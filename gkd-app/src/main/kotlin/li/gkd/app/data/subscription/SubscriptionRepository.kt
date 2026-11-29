@@ -306,7 +306,7 @@ object SubscriptionRepository {
             }
             onStage(SubscriptionAddStage.Downloading)
             val text = try {
-                fetchSubscriptionText(url, "订阅下载失败 url=$url")
+                fetchSubscriptionText(url, "订阅下载失败 subsId=${oldItem?.id ?: "new"}")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -321,7 +321,7 @@ object SubscriptionRepository {
             val subscription = try {
                 RawSubscription.parse(text)
             } catch (e: Exception) {
-                LogUtils.d("订阅解析失败 url=$url", e)
+                LogUtils.d("订阅解析失败 subsId=${oldItem?.id ?: "new"}", e)
                 result = failure(
                     reason = SubscriptionResult.FailureReason.Parse,
                     detail = e.message,

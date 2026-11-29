@@ -130,16 +130,14 @@ fun MainNavigation() {
     // UpsertRuleGroupPage、RuleExcludeEditorPage、A11yScopeAppListPage、
     // BlockA11yAppListPage），而父节点的 effect 在子节点之后执行，一起清会把它们全部打掉。
     val focusManager = LocalFocusManager.current
-    val topKey = mainVm.backStack.lastOrNull()
-    val stackSize = mainVm.backStack.size
-    val previousTop = remember { mutableStateOf<Pair<NavKey?, Int>?>(null) }
-    DisposableEffect(topKey, stackSize) {
-        val previous = previousTop.value
-        previousTop.value = topKey to stackSize
-        if (previous != null && previous.second > stackSize && previous.first != topKey) {
+    val backStackSnapshot by androidx.compose.runtime.snapshotFlow { mainVm.backStack }.collectAsStateWithLifecycle(initialValue = mainVm.backStack)
+    val previousStackSize = remember { androidx.compose.runtime.mutableIntStateOf(backStackSnapshot.size) }
+    
+    LaunchedEffect(backStackSnapshot.size) {
+        if (previousStackSize.intValue > backStackSnapshot.size) {
             focusManager.clearFocus()
         }
-        onDispose { }
+        previousStackSize.intValue = backStackSnapshot.size
     }
     NavDisplay(
         backStack = mainVm.backStack,

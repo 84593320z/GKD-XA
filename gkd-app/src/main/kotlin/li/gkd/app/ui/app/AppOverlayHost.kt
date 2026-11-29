@@ -62,11 +62,13 @@ private fun AccessRestrictedSettingsDlg() {
     val accessRestrictedSettingsShow by accessRestrictedSettingsShowFlow.collectAsStateWithLifecycle()
     val mainVm = MainViewModel.requireCurrent()
     val isPrivilegeServicePage = mainVm.topRoute is PrivilegeServiceRoute
+    val lastShown = remember { androidx.compose.runtime.mutableStateOf(false) }
     LaunchedEffect(isPrivilegeServicePage, accessRestrictedSettingsShow) {
-        if (isPrivilegeServicePage && accessRestrictedSettingsShow && !a11yRunning) {
+        if (isPrivilegeServicePage && accessRestrictedSettingsShow && !a11yRunning && !lastShown.value) {
             toast(UiStrings.permission_reauthorize_to_unrestrict)
             dismissAccessRestrictedSettingsDialog()
         }
+        lastShown.value = accessRestrictedSettingsShow
     }
     if (accessRestrictedSettingsShow && !isPrivilegeServicePage && !a11yRunning) {
         GkAlertDialog(

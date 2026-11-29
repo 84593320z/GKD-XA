@@ -14,6 +14,7 @@ sealed interface SubscriptionResult {
     data class Success(
         val kind: SuccessKind = SuccessKind.None,
         val count: Int = 0,
+        val failedCount: Int = 0,
     ) : SubscriptionResult
 
     data class Failure(
