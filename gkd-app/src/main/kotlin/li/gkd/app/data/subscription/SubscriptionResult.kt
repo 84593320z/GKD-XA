@@ -35,6 +35,7 @@ sealed interface SubscriptionResult {
         DeleteData,
         DeleteFile,
         DuplicateUrl,
+        InvalidUrl,
         Download,
         Parse,
         AlreadyExists,

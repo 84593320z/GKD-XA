@@ -154,9 +154,7 @@ class UpdateStatus(val scope: CoroutineScope) {
                 lastManual = manual
                 checkUpdatingMutex.tryWithStateLock {
                     lastCheckTime = System.currentTimeMillis()
-                    if (!NetworkUtils.isAvailable()) {
-                        error(UiStrings.network_unavailable)
-                    }
+                    // Connectivity is determined by the bounded update request.
                     // 通道既可能是 GitHub Releases API（返回 release 对象），也可能是 version/*.json
                     // （直接就是 NewVersion）。按 URL 形态分流，而不是认某个具体仓库名 ——
                     // 之前这里写死了上游 fork 的仓库地址，换源后这条分支就永远进不去。

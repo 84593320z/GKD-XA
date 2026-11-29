@@ -865,6 +865,7 @@
     <string name="subscription_details_view">查看订阅详情</string>
     <string name="subscription_disabled">订阅已关闭</string>
     <string name="subscription_duplicate_link">已有相同链接订阅</string>
+    <string name="subscription_invalid_link">订阅链接无效或不支持的协议</string>
     <string name="subscription_edit">修改订阅</string>
     <string name="subscription_edit_success">成功修改订阅</string>
     <string name="subscription_exists">订阅已存在</string>
@@ -917,7 +918,6 @@
     <string name="subscriptions_local_excluded_suffix">\n\n不包含本地订阅。</string>
     <string name="subscriptions_update">更新订阅</string>
     <string name="subscriptions_updated_count">更新 %1$s 条订阅</string>
-    <string name="subscriptions_refresh_partial">更新 %1$s 条订阅，%2$s 条失败</string>
     <string name="subscriptions_refresh_partial">更新 %1$s 条订阅，%2$s 条失败</string>
     <string name="switch_state_description">切换%1$s状态</string>
     <string name="switch_toggle">切换开关</string>

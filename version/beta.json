@@ -1,10 +1,15 @@
 {
-  "versionCode": 159,
-  "versionName": "1.5.8",
-  "changelog": "v1.5.8\n\n- 完善 Miuix 界面、无障碍语义和窄屏/大字号适配\n- 加固备份恢复、规则运行时、快照网络边界与正式发布流程",
-  "downloadUrl": "https://github.com/84593320z/GKD-XA/releases/download/v1.5.8/GKD-XA-v1.5.8.apk",
+  "versionCode": 160,
+  "versionName": "1.5.9",
+  "changelog": "v1.5.9\n\n- 修复规则校验与手势参数边界\n- 加固 HTTPS 订阅、防降级和错误脱敏\n- 修正无障碍连接就绪与状态服务调度\n- 优化导航焦点、权限提醒及设置交互\n- 补充回归测试并强化发布 CI",
+  "downloadUrl": "https://github.com/84593320z/GKD-XA/releases/download/v1.5.9/GKD-XA-v1.5.9.apk",
   "fileSize": 0,
   "versionLogs": [
+    {
+      "name": "1.5.9",
+      "code": 160,
+      "desc": "- 修复规则校验与手势参数边界\n- 加固 HTTPS 订阅、防降级和错误脱敏\n- 修正无障碍连接就绪与状态服务调度\n- 优化导航焦点、权限提醒及设置交互\n- 补充回归测试并强化发布 CI"
+    },
     {
       "name": "1.5.8",
       "code": 159,

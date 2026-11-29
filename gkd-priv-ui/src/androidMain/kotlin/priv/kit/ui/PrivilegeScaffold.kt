@@ -82,9 +82,9 @@ public fun PrivilegeScaffold(
         val permissionHostId = rememberSaveable { UUID.randomUUID().toString() }
         val state by viewModel.state.collectAsStateWithLifecycle()
         val startGateState by viewModel.startGateState.collectAsStateWithLifecycle()
-        val visibleSystemPrompt by viewModel.visibleSystemPrompt
-            .debouncedForDisplay()
-            .collectAsStateWithLifecycle(initialValue = null)
+        val visibleSystemPrompt by remember(viewModel.visibleSystemPrompt) {
+            viewModel.visibleSystemPrompt.debouncedForDisplay()
+        }.collectAsStateWithLifecycle(initialValue = null)
         val interactionEnabled = viewModel.canInteract(startGateState)
         val notificationPermission = if (isPrivilegeUiNotificationPermissionSupported()) {
             Manifest.permission.POST_NOTIFICATIONS

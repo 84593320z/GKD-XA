@@ -16,9 +16,14 @@ internal object SubscriptionUrlPolicy {
         return validate(candidate, metadata = metadataUrl != null, trustedBase = configured)
     }
 
+    /** Invalid metadata must not block refresh via the original configured endpoint. */
+    fun resolveRefreshUrl(configuredUrl: String, updateUrl: String?): String? =
+        resolveUpdateUrl(configuredUrl, updateUrl) ?: resolveUpdateUrl(configuredUrl, null)
+
     fun resolveCheckUrl(configuredUrl: String, updateUrl: String?, checkUrl: String?): String? {
-        val relativeBase = updateUrl ?: configuredUrl
-        val candidate = checkUrl?.let { runCatching { URI(relativeBase).resolve(it).toString() }.getOrNull() }
+        val checkMetadataUrl = checkUrl ?: return null
+        val trustedUpdateUrl = resolveUpdateUrl(configuredUrl, updateUrl) ?: return null
+        val candidate = runCatching { URI(trustedUpdateUrl).resolve(checkMetadataUrl).toString() }.getOrNull()
             ?: return null
         return validate(candidate, metadata = true, trustedBase = configuredUrl)
     }

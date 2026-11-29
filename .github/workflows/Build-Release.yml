@@ -19,11 +19,26 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: zulu
           java-version: '21'
       - uses: gradle/actions/setup-gradle@4c125117fe7c5aed11272ec4213f602f012f89f2 # v5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Set up Android SDK API 37 and Build Tools
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          accept-android-sdk-licenses: true
+          packages: 'platform-tools platforms;android-37 build-tools;37.0.0'
+      - name: Require release tag to target a commit on main
+        env:
+          TAG_COMMIT: ${{ github.sha }}
+        run: |
+          git fetch --no-tags --unshallow origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$TAG_COMMIT" refs/remotes/origin/main
       - name: Validate tagged source metadata
         env:
           TAG: ${{ github.ref_name }}
@@ -35,8 +50,51 @@ jobs:
           python3 gkd-priv-ui/tools/verify_fork.py
           chmod +x ./gradlew
           ./gradlew -p buildSrc -I "$GITHUB_WORKSPACE/buildSrc/src/test/regression.init.gradle" buildSnapshotRegression --no-configuration-cache --stacktrace
-          ./gradlew gkd-priv-ui:testDebugUnitTest gkd-app:testGkdDebugUnitTest gkd-selector:jvmTest gkd-db:jvmTest --stacktrace
-      - name: Build with the repository release key
+          ./gradlew gkd-priv-ui:testDebugUnitTest gkd-app:testGkdDebugUnitTest gkd-selector:jvmTest gkd-selector:jsNodeTest gkd-db:jvmTest --stacktrace
+          ./gradlew gkd-selector:jsProductionExecutableCompileSync --stacktrace
+      - name: Run selector JavaScript regressions before signing
+        run: |
+          npm install --global pnpm@12.5.1
+          pnpm install --frozen-lockfile
+          pnpm --dir gkd-selector build
+          pnpm --dir gkd-selector type-check
+          pnpm --dir gkd-selector test:node
+      - name: Build optimized verification APK without release credentials
+        run: ./gradlew gkd-app:assembleGkdPerf --no-configuration-cache --stacktrace
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: verification-reports
+          path: |
+            **/build/test-results/**
+            **/build/reports/tests/**
+            **/build/reports/miuix-ui/**
+            gkd-app/build/outputs/mapping/gkdPerf/**
+          if-no-files-found: warn
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: android-release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: zulu
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@4c125117fe7c5aed11272ec4213f602f012f89f2 # v5
+      - name: Set up Android SDK API 37 and Build Tools
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          accept-android-sdk-licenses: true
+          packages: 'platform-tools platforms;android-37 build-tools;37.0.0'
+      - name: Build and sign with the repository release key
         env:
           GKD_STORE_FILE_BASE64: ${{ secrets.GKD_STORE_FILE_BASE64 }}
           GKD_STORE_PASSWORD: ${{ secrets.GKD_STORE_PASSWORD }}
@@ -52,7 +110,7 @@ jobs:
           trap 'rm -f "$GKD_STORE_FILE"' EXIT
           umask 077
           printf '%s' "$GKD_STORE_FILE_BASE64" | base64 --decode > "$GKD_STORE_FILE"
-          ./gradlew gkd-app:assembleGkdRelease --no-configuration-cache --stacktrace
+          bash ./gradlew gkd-app:assembleGkdRelease --no-configuration-cache --stacktrace
       - name: Verify and package the exact signed APK
         env:
           TAG: ${{ github.ref_name }}
@@ -62,19 +120,9 @@ jobs:
           name: release
           path: release/
           if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: verification-reports
-          path: |
-            **/build/test-results/**
-            **/build/reports/tests/**
-            **/build/reports/miuix-ui/**
-            gkd-app/build/outputs/mapping/gkdRelease/**
-          if-no-files-found: warn
 
   release:
-    needs: build
+    needs: sign
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

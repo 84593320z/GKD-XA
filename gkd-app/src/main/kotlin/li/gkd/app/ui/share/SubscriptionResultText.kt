@@ -25,6 +25,7 @@ val SubscriptionResult.message: String?
             SubscriptionResult.FailureReason.DeleteFile ->
                 detailMessage(UiStrings.subscription_file_delete_cancelled, detail)
             SubscriptionResult.FailureReason.DuplicateUrl -> UiStrings.subscription_duplicate_link
+            SubscriptionResult.FailureReason.InvalidUrl -> UiStrings.subscription_invalid_link
             SubscriptionResult.FailureReason.Download -> detailMessage(UiStrings.subscription_file_download_failed, detail)
             SubscriptionResult.FailureReason.Parse -> detailMessage(UiStrings.subscription_file_parsing_failed, detail)
             SubscriptionResult.FailureReason.AlreadyExists -> UiStrings.subscription_exists

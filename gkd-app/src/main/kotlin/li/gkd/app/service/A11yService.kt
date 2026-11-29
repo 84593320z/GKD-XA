@@ -40,6 +40,16 @@ import li.gkd.app.util.runMainPost
 import li.gkd.app.util.ToastUtils.toast
 import kotlin.coroutines.resume
 
+internal enum class A11yServiceConnectionState { Disconnected, Created, Connected }
+
+internal class A11yServiceConnectionStateFlow {
+    private val mutableState = MutableStateFlow(A11yServiceConnectionState.Disconnected)
+    val state: StateFlow<A11yServiceConnectionState> = mutableState
+    @Synchronized fun onCreated() { mutableState.value = A11yServiceConnectionState.Created }
+    @Synchronized fun onConnected() { if (mutableState.value == A11yServiceConnectionState.Created) mutableState.value = A11yServiceConnectionState.Connected }
+    @Synchronized fun onDisconnected() { mutableState.value = A11yServiceConnectionState.Disconnected }
+}
+
 @SuppressLint("AccessibilityPolicy")
 abstract class A11yService : AccessibilityService(), A11yCommonImpl {
     private val lifecycleHooks = LifecycleHooks()
@@ -119,6 +129,7 @@ abstract class A11yService : AccessibilityService(), A11yCommonImpl {
             ) false else {
                 stopping = true
                 tempShutdownFlag = temp
+                connectionState.onDisconnected()
                 true
             }
         }
@@ -215,7 +226,9 @@ abstract class A11yService : AccessibilityService(), A11yCommonImpl {
         super.onCreate()
         synchronized(startIntent) {
             startRequest = startIntent.onCreated(this, readSystemEnabled())
+            if (startIntent.created !== this) return // Ignore stale or duplicate binds.
             isRunning.value = true
+            if (startRequest != null) connectionState.onCreated() else connectionState.onDisconnected()
         }
         scope.launch {
             appRuntimeReady.await()
@@ -233,6 +246,7 @@ abstract class A11yService : AccessibilityService(), A11yCommonImpl {
     override fun onServiceConnected() {
         super.onServiceConnected()
         systemConnected = true
+
         connectRuntimeIfReady()
     }
 
@@ -247,10 +261,19 @@ abstract class A11yService : AccessibilityService(), A11yCommonImpl {
             connected = true
             instance = this
         }
-        if (!currentAppUseA11y) return
-        if (!A11yRuntime.onA11yConnected(this)) return
+        activateRuntimeIfPreferred()
+    }
+
+    // Platform binding and runtime selection are separate. A mode switch can reuse this bind.
+    internal fun activateRuntimeIfPreferred() = runMainPost {
+        if (!isAvailable || !currentAppUseA11y || CrashRecovery.isRecoveryBlocked) return@runMainPost
+        if (!A11yRuntime.onA11yConnected(this)) return@runMainPost
         synchronized(startIntent) {
-            if (!isAvailable) return
+            if (!isAvailable || !startIntent.canConnect(this, startRequest) || !A11yRuntime.isEffective(this)) {
+                return@runMainPost
+            }
+            connectionState.onConnected()
+            if (announced) return@runMainPost
             announced = true
             updateEnableAutomator(true)
         }
@@ -268,6 +291,7 @@ abstract class A11yService : AccessibilityService(), A11yCommonImpl {
             if (belongedToLatestOnDestroy) {
                 if (!startIntent.requestedEnabled) startIntent.observeSystemDisable(readSystemEnabled())
                 isRunning.value = false
+                connectionState.onDisconnected()
             }
         }
         A11yRuntime.onA11yDisconnected(
@@ -282,6 +306,8 @@ abstract class A11yService : AccessibilityService(), A11yCommonImpl {
 
     companion object {
         private val startIntent = AccessibilityStartIntent<A11yService>()
+        private val connectionState = A11yServiceConnectionStateFlow()
+        internal val connectionStateFlow: StateFlow<A11yServiceConnectionState> = connectionState.state
 
         internal fun toggleStartup(onToggled: (AccessibilityStartIntent.Request) -> Unit = {}): AccessibilityStartIntent.Request =
             synchronized(startIntent) { startIntent.toggle().also(onToggled) }

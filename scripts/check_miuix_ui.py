@@ -30,8 +30,8 @@ def audit():
     if "implementation(libs.priv.kit.ui)" in build or "priv-ui-android:" in build:
         errors.append("Do not combine the source fork with the published UI artifact")
     versions = (ROOT / "gradle/libs.versions.toml").read_text()
-    if not re.search(r'^miuix = "0\.9\.4"$', versions, re.M):
-        errors.append("Update the pinned native API audit and rendering tests before changing Miuix")
+    if not re.search(r'^miuix = "0\.9\.5-rc02"$', versions, re.M):
+        errors.append("Miuix 0.9.5-rc02 is pinned for NavDisplay focus handling; review navigation and rendering tests before changing it")
     aliases = {"PerfSwitch": "GkSwitch", "PerfCheckbox": "GkCheckbox",
                "TextSwitch": "GkTextSwitch", "SettingItem": "GkSettingItem"}
     for alias, target in aliases.items():

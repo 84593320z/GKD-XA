@@ -21,17 +21,14 @@ import li.gkd.app.appStartupFailure
 import li.gkd.app.priv.CrashRecovery
 import li.gkd.app.util.LogUtils
 
-/**
- * 恢复自本地构建 APK（仓库 main 没有这个文件，且它从未进过 git —— source-paths.txt 里查不到）。
- * 本地包 manifest 额外声明了 li.gkd.app.receiver.BootReceiver 与
- * li.gkd.app.service.StatusServiceJobService，并出现 RECEIVE_BOOT_COMPLETED /
- * android.permission.BIND_JOB_SERVICE 两个字符串（CI 包里都没有）。
- *
- * 行号来自 debug 包 .line：JOB_ID/DELAY 常量、JobService 16-30、scheduleStatusServiceBootWake 33-49。
- */
 private const val JOB_ID = 0x474b44 // 'G''K''D'
+private const val BOOT_WAKE_INTERVAL_MILLIS = 15 * 60 * 1_000L
 
-private const val BOOT_WAKE_DELAY_MILLIS = 10_000L
+internal fun shouldKeepStatusServiceBootWake(
+    enabled: Boolean,
+    notificationPermissionGranted: Boolean,
+    foregroundServicePermissionGranted: Boolean,
+): Boolean = enabled && notificationPermissionGranted && foregroundServicePermissionGranted
 
 class StatusServiceJobService : JobService() {
     private val serviceScope = MainScope()
@@ -39,7 +36,8 @@ class StatusServiceJobService : JobService() {
 
     override fun onStartJob(params: JobParameters?): Boolean {
         params ?: return false
-        if (CrashRecovery.isRecoveryBlocked || appStartupFailure.value != null) return false
+        if (!reconcileStatusServiceBootWake(applicationContext, installIfMissing = false)) return false
+        if (StatusService.isRunning.value) return false
         wakeJob?.cancel()
         wakeJob = serviceScope.launch {
             // A failed migration ends this attempt. Only an explicit retry in the app can
@@ -55,7 +53,7 @@ class StatusServiceJobService : JobService() {
                     failed.cancel()
                 }
             }
-            if (ready && !CrashRecovery.isRecoveryBlocked) {
+            if (ready) {
                 try {
                     StatusService.autoStart()
                 } catch (error: CancellationException) {
@@ -65,7 +63,7 @@ class StatusServiceJobService : JobService() {
                 }
             }
             jobFinished(params, false)
-            if (ready) scheduleStatusServiceBootWake(applicationContext)
+            reconcileStatusServiceBootWake(applicationContext, installIfMissing = false)
         }
         return true
     }
@@ -73,7 +71,8 @@ class StatusServiceJobService : JobService() {
     override fun onStopJob(params: JobParameters?): Boolean {
         wakeJob?.cancel()
         wakeJob = null
-        return appRuntimeReady.isCompleted && !CrashRecovery.isRecoveryBlocked
+        // A periodic job already has a next run; never request a rapid retry on interruption.
+        return false
     }
 
     override fun onDestroy() {
@@ -82,20 +81,34 @@ class StatusServiceJobService : JobService() {
     }
 }
 
-/** 常驻通知自启兜底：BOOT_COMPLETED 在部分 ROM 上收不到，用 persisted Job 再拉一次。 */
-fun scheduleStatusServiceBootWake(context: Context) {
-    if (!appRuntimeReady.isCompleted || CrashRecovery.isRecoveryBlocked) return
-    val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
-    if (scheduler.allPendingJobs.none { it.id == JOB_ID }) {
+/** Best-effort wakeup when the ROM misses BOOT_COMPLETED; not an FGS start exemption. */
+internal fun reconcileStatusServiceBootWake(
+    context: Context,
+    installIfMissing: Boolean = true,
+): Boolean = synchronized(StatusService.lifecycleLock) {
+    val ready = appRuntimeReady.isCompleted
+    val keep = !CrashRecovery.isRecoveryBlocked && appStartupFailure.value == null &&
+        (!ready || StatusService.shouldKeepBootWake)
+    // While startup is pending, keep an existing persisted job but do not install a new one.
+    if (keep && (!ready || !installIfMissing)) return@synchronized true
+
+    val scheduler = context.getSystemService(JobScheduler::class.java) ?: return@synchronized keep
+    if (!keep) {
+        scheduler.cancel(JOB_ID)
+        return@synchronized false
+    }
+    // Migrate a legacy one-shot job, but do not reset an installed periodic cadence.
+    if (scheduler.getPendingJob(JOB_ID)?.isPeriodic != true) {
         val jobInfo = JobInfo.Builder(
             JOB_ID,
             ComponentName(context, StatusServiceJobService::class.java),
         ).setPersisted(true)
-            .setMinimumLatency(BOOT_WAKE_DELAY_MILLIS)
+            .setPeriodic(BOOT_WAKE_INTERVAL_MILLIS)
             .build()
         val result = scheduler.schedule(jobInfo)
-        if (result != JobScheduler.RESULT_SUCCESS) {                              // line 43
+        if (result != JobScheduler.RESULT_SUCCESS) {
             LogUtils.d("注册常驻通知自启兜底失败: $result")
         }
     }
+    true
 }
