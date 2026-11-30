@@ -9,6 +9,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import li.gkd.app.text.UiStrings
 import li.gkd.app.priv.AutomationService
 import li.gkd.app.priv.uiAutomationOccupiedFlow
@@ -41,34 +42,32 @@ fun AppOverlayHost() {
     }
 }
 
-private val accessRestrictedSettingsShowFlow = MutableStateFlow(false)
+private class AccessRestrictedSettingsRequest
+
+private val accessRestrictedSettingsRequests = MutableStateFlow<AccessRestrictedSettingsRequest?>(null)
 
 fun showAccessRestrictedSettingsDialog() {
-    accessRestrictedSettingsShowFlow.value = true
-}
-
-private fun dismissAccessRestrictedSettingsDialog() {
-    accessRestrictedSettingsShowFlow.value = false
+    // 合并未处理的提醒；处理后的新请求使用不同对象，避免状态合并时漏掉再次触发。
+    accessRestrictedSettingsRequests.update { it ?: AccessRestrictedSettingsRequest() }
 }
 
 @Composable
 private fun AccessRestrictedSettingsDlg() {
     val a11yRunning by A11yService.isRunning.collectAsStateWithLifecycle()
-    LaunchedEffect(a11yRunning) {
-        if (a11yRunning) {
-            dismissAccessRestrictedSettingsDialog()
-        }
-    }
-    val accessRestrictedSettingsShow by accessRestrictedSettingsShowFlow.collectAsStateWithLifecycle()
+    val pendingRequest by accessRestrictedSettingsRequests.collectAsStateWithLifecycle()
+    val request = pendingRequest
     val mainVm = MainViewModel.requireCurrent()
     val isPrivilegeServicePage = mainVm.topRoute is PrivilegeServiceRoute
-    LaunchedEffect(isPrivilegeServicePage, accessRestrictedSettingsShow) {
-        if (isPrivilegeServicePage && accessRestrictedSettingsShow && !a11yRunning) {
-            toast(UiStrings.permission_reauthorize_to_unrestrict)
-            dismissAccessRestrictedSettingsDialog()
+    LaunchedEffect(request, isPrivilegeServicePage, a11yRunning) {
+        if (request != null && (a11yRunning || isPrivilegeServicePage)) {
+            val consumed = accessRestrictedSettingsRequests.compareAndSet(request, null)
+            if (consumed && !a11yRunning) {
+                toast(UiStrings.permission_reauthorize_to_unrestrict)
+            }
         }
     }
-    if (accessRestrictedSettingsShow && !isPrivilegeServicePage && !a11yRunning) {
+    if (request != null && !isPrivilegeServicePage && !a11yRunning) {
+        fun dismiss() = accessRestrictedSettingsRequests.compareAndSet(request, null)
         GkAlertDialog(
             title = {
                 Text(text = UiStrings.permission_restricted)
@@ -76,24 +75,19 @@ private fun AccessRestrictedSettingsDlg() {
             text = {
                 Text(text = UiStrings.restricted_settings_permission_description)
             },
-            onDismissRequest = {
-                dismissAccessRestrictedSettingsDialog()
-            },
+            onDismissRequest = { dismiss() },
             confirmButton = {
                 TextButton(
                     text = UiStrings.permission_go_grant,
                     onClick = {
-                        dismissAccessRestrictedSettingsDialog()
-                        mainVm.navigatePage(PrivilegeServiceRoute)
+                        if (dismiss()) mainVm.navigatePage(PrivilegeServiceRoute)
                     },
                 )
             },
             dismissButton = {
                 TextButton(
                     text = UiStrings.action_close,
-                    onClick = {
-                        dismissAccessRestrictedSettingsDialog()
-                    },
+                    onClick = { dismiss() },
                 )
             },
         )

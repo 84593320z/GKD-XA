@@ -9,7 +9,7 @@ import li.gkd.app.a11y.updateSystemDefaultAppId
 import li.gkd.app.app
 import li.gkd.app.appScope
 import li.gkd.app.service.StatusService
-import li.gkd.app.service.scheduleStatusServiceBootWake
+import li.gkd.app.service.reconcileStatusServiceBootWake
 import li.gkd.app.appRuntimeReady
 import li.gkd.app.priv.CrashRecovery
 import li.gkd.app.permission.PermissionStates
@@ -41,7 +41,7 @@ object RuntimeStateSynchronizer {
                 runStep(loc, "ensureWriteSecureSettings") { privilegeContextFlow.value?.ensureWriteSecureSettings() }
                 runStep(loc, "refreshAll") { PermissionStates.refreshAll() }
                 runStep(loc, "autoStartStatusService") { StatusService.autoStart() }
-                runStep(loc, "scheduleStatusServiceBootWake") { scheduleStatusServiceBootWake(app) }
+                runStep(loc, "reconcileStatusServiceBootWake") { reconcileStatusServiceBootWake(app) }
                 runStep(loc, "fixRestartAutomatorService") { fixRestartAutomatorService() }
                 runStep(loc, "armA11yService") { armA11yService(loc = "sync($loc)") }
             }

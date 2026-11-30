@@ -5,6 +5,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DiagnosticFilesTest {
+    @Test fun settingsStoreDiagnosticProducerRedactsAiApiKeyAndCustomHeaderValue() {
+        val store = li.gkd.app.data.settings.SettingsStore(
+            // Override only META-derived defaults so this real store serialization stays JVM-only.
+            actionToast = "GKD-XA",
+            customNotifTitle = "GKD-XA",
+            updateChannel = 0,
+            aiConfig = li.gkd.app.data.settings.AiConfig(
+                apiKey = "gkd-regression-api-secret",
+                headers = listOf(li.gkd.app.data.settings.AiHeader("X-Custom-Secret", "gkd-regression-header-secret")),
+            ),
+        )
+        val temp = Files.createTempDirectory("diagnostic-settings-secrets").toFile()
+        try {
+            val target = temp.resolve("store.json")
+            val json = kotlinx.serialization.json.Json { encodeDefaults = true }
+            DiagnosticBudget().writeJson(target, json, store)
+            val output = target.readText()
+            assertFalse(output.contains("gkd-regression-api-secret"))
+            assertFalse(output.contains("gkd-regression-header-secret"))
+            assertTrue(output.contains("X-Custom-Secret"))
+            assertTrue(output.contains("********"))
+        } finally { temp.deleteRecursively() }
+    }
+
     @Test fun redactsActualHeaderObjectsAndNestedText() {
         val text = """{"headers":[{"name":"X-Custom","value":"custom-secret"}],"apiKey":"key-secret","events":["Bearer bearer-secret"],"status":"ready"}"""
         val result = DiagnosticFiles.redact(text)

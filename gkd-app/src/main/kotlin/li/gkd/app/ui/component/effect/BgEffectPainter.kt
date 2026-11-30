@@ -3,11 +3,11 @@
 
 package li.gkd.app.ui.component.effect
 
+import android.graphics.RuntimeShader
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.compose.ui.graphics.Brush
-import top.yukonga.miuix.kmp.blur.RuntimeShader
-import top.yukonga.miuix.kmp.blur.asBrush
+import androidx.compose.ui.graphics.ShaderBrush
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -20,7 +20,7 @@ internal class BgEffectPainter {
         }
     }
 
-    val brush: Brush get() = runtimeShader.asBrush()
+    val brush: Brush by lazy { ShaderBrush(runtimeShader) }
 
     private val resolution = FloatArray(2)
     private val bound = FloatArray(4)

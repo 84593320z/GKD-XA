@@ -12,7 +12,11 @@ val SubscriptionResult.message: String?
             SubscriptionResult.SuccessKind.Added -> UiStrings.subscription_add_success
             SubscriptionResult.SuccessKind.Modified -> UiStrings.subscription_edit_success
             SubscriptionResult.SuccessKind.Refreshed -> {
-                if (count > 0) UiStrings.subscriptions_updated_count(count) else UiStrings.updates_none
+                when {
+                    failedCount > 0 -> UiStrings.subscriptions_refresh_partial(count, failedCount)
+                    count > 0 -> UiStrings.subscriptions_updated_count(count)
+                    else -> UiStrings.updates_none
+                }
             }
         }
 
@@ -21,6 +25,7 @@ val SubscriptionResult.message: String?
             SubscriptionResult.FailureReason.DeleteFile ->
                 detailMessage(UiStrings.subscription_file_delete_cancelled, detail)
             SubscriptionResult.FailureReason.DuplicateUrl -> UiStrings.subscription_duplicate_link
+            SubscriptionResult.FailureReason.InvalidUrl -> UiStrings.subscription_invalid_link
             SubscriptionResult.FailureReason.Download -> detailMessage(UiStrings.subscription_file_download_failed, detail)
             SubscriptionResult.FailureReason.Parse -> detailMessage(UiStrings.subscription_file_parsing_failed, detail)
             SubscriptionResult.FailureReason.AlreadyExists -> UiStrings.subscription_exists

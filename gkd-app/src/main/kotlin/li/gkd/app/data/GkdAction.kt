@@ -31,6 +31,14 @@ data class ActionResult(
     val position: Pair<Float, Float>? = null,
 )
 
+internal fun isFinitePosition(position: Pair<Float, Float>): Boolean = position.first.isFinite() && position.second.isFinite()
+
+internal fun resolvePositionOrFallback(
+    isExplicit: Boolean,
+    calculated: Pair<Float, Float>?,
+    fallback: Pair<Float, Float>,
+): Pair<Float, Float>? = (if (isExplicit) calculated else fallback)?.takeIf(::isFinitePosition)
+
 sealed class ActionPerformer(val action: String) {
     abstract suspend fun perform(
         node: AccessibilityNodeInfo,
@@ -56,9 +64,14 @@ sealed class ActionPerformer(val action: String) {
             locationProps: RawSubscription.LocationProps,
         ): ActionResult {
             val rect = node.toHidden.boundsInScreen
-            val p = locationProps.position?.calc(rect)
-            val x = p?.first ?: ((rect.right + rect.left) / 2f)
-            val y = p?.second ?: ((rect.bottom + rect.top) / 2f)
+            val position = locationProps.position
+            val p = resolvePositionOrFallback(
+                isExplicit = position != null,
+                calculated = position?.calc(rect),
+                fallback = ((rect.right + rect.left) / 2f) to ((rect.bottom + rect.top) / 2f),
+            ) ?: return ActionResult(action = action, result = false)
+            val x = p.first
+            val y = p.second
             if (!ScreenUtils.inScreen(x, y)) {
                 return ActionResult(
                     action = action,
@@ -131,9 +144,14 @@ sealed class ActionPerformer(val action: String) {
             locationProps: RawSubscription.LocationProps,
         ): ActionResult {
             val rect = node.toHidden.boundsInScreen
-            val p = locationProps.position?.calc(rect)
-            val x = p?.first ?: ((rect.right + rect.left) / 2f)
-            val y = p?.second ?: ((rect.bottom + rect.top) / 2f)
+            val position = locationProps.position
+            val p = resolvePositionOrFallback(
+                isExplicit = position != null,
+                calculated = position?.calc(rect),
+                fallback = ((rect.right + rect.left) / 2f) to ((rect.bottom + rect.top) / 2f),
+            ) ?: return ActionResult(action = action, result = false)
+            val x = p.first
+            val y = p.second
             // 某些系统的 ViewConfiguration.getLongPressTimeout() 返回 300 , 这将导致触发普通的 click 事件
             if (!ScreenUtils.inScreen(x, y)) {
                 return ActionResult(
@@ -214,8 +232,11 @@ sealed class ActionPerformer(val action: String) {
                 action = action,
                 result = false,
             )
-            val startP = swipeArg.start.calc(rect)
-            val endP = swipeArg.end?.calc(rect) ?: startP
+            if (!swipeArg.isValid) return ActionResult(action = action, result = false)
+            val startP = swipeArg.start.calc(rect)?.takeIf(::isFinitePosition)
+            val endP = swipeArg.end?.let { end ->
+                end.calc(rect) ?: return ActionResult(action = action, result = false)
+            } ?: startP
             if (startP == null || endP == null) {
                 return ActionResult(
                     action = action,

@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
@@ -185,11 +186,14 @@ data class RawSubscription(
             }
         }
 
+        val isValid: Boolean
+            get() = pattern == null || patternRegex != null
+
         fun match(value: String?): Boolean {
             if (value == null) return false
             if (exclude?.contains(value) == true) return false
             if (include?.contains(value) == false) return false
-            if (patternRegex?.matches(value) == false) return false
+            if (!isValid || patternRegex?.matches(value) == false) return false
             return true
         }
     }
@@ -248,7 +252,16 @@ data class RawSubscription(
         private val yArr by lazy { arrayOf(topExp, bottomExp, yExp) }
 
         val isValid by lazy {
-            xArr.any { it != null } && yArr.any { it != null }
+            val fields = listOf(
+                left to leftExp,
+                right to rightExp,
+                x to xExp,
+                top to topExp,
+                bottom to bottomExp,
+                y to yExp,
+            )
+            fields.all { (source, expression) -> source == null || expression != null } &&
+                xArr.any { it != null } && yArr.any { it != null }
         }
 
         /**
@@ -273,7 +286,7 @@ data class RawSubscription(
                     yExp != null -> y0
                     else -> null
                 }
-                if (x != null && y != null) {
+                if (x != null && y != null && x.isFinite() && y.isFinite()) {
                     return x to y
                 }
             } catch (e: Exception) {
@@ -312,7 +325,10 @@ data class RawSubscription(
         val start: Position,
         val end: Position?,
         val duration: Long,
-    )
+    ) {
+        val isValid: Boolean
+            get() = start.isValid && end?.isValid != false && duration in 1L..60_000L
+    }
 
     interface LocationProps {
         // click
@@ -549,6 +565,16 @@ data class RawSubscription(
     companion object {
 
         private fun RawGroupProps.getErrorDesc(): String? {
+            val invalidVersionNamePattern =
+                (this as? RawAppRuleProps)?.versionName?.isValid == false ||
+                    (this as? RawGlobalRuleProps)?.apps.orEmpty().any { it.versionName?.isValid == false } ||
+                    rules.any { rule ->
+                        (rule as? RawAppRuleProps)?.versionName?.isValid == false ||
+                            (rule as? RawGlobalRuleProps)?.apps.orEmpty().any { it.versionName?.isValid == false }
+                    }
+            if (invalidVersionNamePattern) {
+                return UiStrings.rule_invalid_detail("versionName pattern is invalid")
+            }
             val allSelectorStrings = rules.flatMap { r ->
                 r.getAllSelectorStrings()
             }
@@ -571,6 +597,9 @@ data class RawSubscription(
             rules.forEach { r ->
                 if (r.position?.isValid == false) {
                     return UiStrings.rule_invalid_position(r.position)
+                }
+                if (r.swipeArg?.isValid == false) {
+                    return UiStrings.rule_invalid_detail("swipeArg is invalid")
                 }
             }
             return null
@@ -617,7 +646,6 @@ data class RawSubscription(
                         }
                     }
                 } catch (_: Exception) {
-                    LogUtils.d("位置表达式校验失败（正文已省略）")
                     null
                 }
             } else {
@@ -625,37 +653,38 @@ data class RawSubscription(
             }
         }
 
-        private fun getPosition(jsonObject: JsonObject?, useSelf: Boolean = false): Position? {
-            return when (val element = if (useSelf) jsonObject else jsonObject?.get("position")) {
+        private fun getPosition(jsonElement: JsonElement?, useSelf: Boolean = false): Position? {
+            val element = if (useSelf) jsonElement else when (jsonElement) {
+                null, JsonNull -> null
+                is JsonObject -> jsonElement["position"]
+                else -> error("rule must be an object")
+            }
+            return when (element) {
+                null, JsonNull -> null
                 is JsonObject -> Position(
-                    left = element["left"]?.jsonPrimitive?.content,
-                    bottom = element["bottom"]?.jsonPrimitive?.content,
-                    top = element["top"]?.jsonPrimitive?.content,
-                    right = element["right"]?.jsonPrimitive?.content,
-                    x = element["x"]?.jsonPrimitive?.content,
-                    y = element["y"]?.jsonPrimitive?.content,
+                    left = element["left"]?.jsonPrimitive?.contentOrNull,
+                    bottom = element["bottom"]?.jsonPrimitive?.contentOrNull,
+                    top = element["top"]?.jsonPrimitive?.contentOrNull,
+                    right = element["right"]?.jsonPrimitive?.contentOrNull,
+                    x = element["x"]?.jsonPrimitive?.contentOrNull,
+                    y = element["y"]?.jsonPrimitive?.contentOrNull,
                 )
-
-                else -> null
+                else -> error("position must be an object")
             }
         }
-
         private fun getSwipeArg(
             jsonObject: JsonObject?
         ): SwipeArg? = when (val element = jsonObject?.get("swipeArg")) {
-            is JsonObject -> {
-                SwipeArg(
-                    start = getPosition(element["start"]?.jsonObject, true)
-                        ?: error("swipe start position is required"),
-                    end = getPosition(element["end"]?.jsonObject, true),
-                    duration = element["duration"]?.jsonPrimitive?.long
-                        ?: error("swipe duration is required"),
-                )
-            }
-
-            else -> null
+            null, JsonNull -> null
+            is JsonObject -> SwipeArg(
+                start = getPosition(element["start"], true)
+                    ?: error("swipe start position is required"),
+                end = getPosition(element["end"], true),
+                duration = element["duration"]?.jsonPrimitive?.long
+                    ?: error("swipe duration is required"),
+            )
+            else -> error("swipeArg must be an object")
         }
-
         private fun getStringIArray(jsonObject: JsonObject?, name: String): List<String>? {
             return when (val element = jsonObject?.get(name)) {
                 JsonNull, null -> null

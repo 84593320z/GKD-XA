@@ -10,12 +10,6 @@ import java.net.ServerSocket
 import java.net.URI
 
 object NetworkUtils {
-    fun isAvailable(): Boolean = try {
-        InetAddress.getByName("www.baidu.com") != null
-    } catch (_: Throwable) {
-        false
-    }
-
     fun isLocalNetworkUrl(url: String): Boolean {
         val host = runCatching { URI(url).host }
             .getOrNull()
