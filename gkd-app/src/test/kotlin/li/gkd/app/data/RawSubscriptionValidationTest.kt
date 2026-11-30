@@ -55,6 +55,21 @@ class RawSubscriptionValidationTest {
     }
 
     @Test
+    fun nullOptionalPositionCoordinateDoesNotInvalidateGroup() {
+        val group = parseAppGroup(
+            """
+            {
+              name: 'App rules', key: 1,
+              rules: [{ position: { x: '1', y: '2', left: null } }],
+            }
+            """.trimIndent(),
+        )
+
+        assertTrue(group.valid)
+        assertNotNull(group.rules[0].position)
+    }
+
+    @Test
     fun malformedExplicitPositionAndSwipeObjectsDoNotDisappear() {
         assertThrows(IllegalStateException::class.java) {
             parseAppGroup("{ name: 'App rules', key: 1, rules: [{ position: 'bad' }] }")
