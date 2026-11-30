@@ -18,8 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          # Pin the event tag and assert its SHA before signing.
           persist-credentials: false
-          ref: ${{ github.sha }}
+          ref: ${{ github.ref }}
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: zulu
@@ -32,11 +33,15 @@ jobs:
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           accept-android-sdk-licenses: true
-          packages: 'platform-tools platforms;android-37.2 build-tools;37.0.0'
+          packages: 'platform-tools platforms;android-37.0 platforms;android-37.2 build-tools;37.0.0'
       - name: Require release tag to target a commit on main
         env:
+          TAG: ${{ github.ref_name }}
           TAG_COMMIT: ${{ github.sha }}
         run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TAG_COMMIT"
+          test "$(git describe --tags --exact-match)" = "$TAG"
           git fetch --no-tags --unshallow origin +refs/heads/main:refs/remotes/origin/main
           git merge-base --is-ancestor "$TAG_COMMIT" refs/remotes/origin/main
       - name: Validate tagged source metadata
@@ -82,8 +87,17 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          # Pin the event tag and assert its SHA before signing.
           persist-credentials: false
-          ref: ${{ github.sha }}
+          ref: ${{ github.ref }}
+      - name: Verify signing checkout matches the release tag
+        env:
+          TAG: ${{ github.ref_name }}
+          TAG_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TAG_COMMIT"
+          test "$(git describe --tags --exact-match)" = "$TAG"
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: zulu
@@ -93,7 +107,7 @@ jobs:
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           accept-android-sdk-licenses: true
-          packages: 'platform-tools platforms;android-37.2 build-tools;37.0.0'
+          packages: 'platform-tools platforms;android-37.0 platforms;android-37.2 build-tools;37.0.0'
       - name: Build and sign with the repository release key
         env:
           GKD_STORE_FILE_BASE64: ${{ secrets.GKD_STORE_FILE_BASE64 }}

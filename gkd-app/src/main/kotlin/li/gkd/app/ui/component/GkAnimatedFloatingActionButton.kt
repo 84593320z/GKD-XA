@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import li.gkd.app.store.AppStore.storeFlow
+import li.gkd.app.ui.component.effect.isRuntimeShaderSupported
 import li.gkd.app.ui.liquid.lens
 import li.gkd.app.ui.liquid.vibrancy
 import li.gkd.app.ui.share.LocalDarkTheme
@@ -35,33 +36,22 @@ import li.gkd.app.ui.share.LocalLayerBackdrop
 import li.gkd.app.util.TimeUtils.throttle
 import top.yukonga.miuix.kmp.blur.blur
 import top.yukonga.miuix.kmp.blur.drawBackdrop
-import top.yukonga.miuix.kmp.blur.highlight.BloomStroke
-import top.yukonga.miuix.kmp.blur.highlight.Highlight
-import top.yukonga.miuix.kmp.blur.highlight.LightPosition
-import top.yukonga.miuix.kmp.blur.highlight.LightSource
-import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
+import top.yukonga.miuix.kmp.material.EdgeLightSource
+import top.yukonga.miuix.kmp.material.EdgePeak
+import top.yukonga.miuix.kmp.material.EdgeStroke
+import top.yukonga.miuix.kmp.material.drawEdgeStroke
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val elevationDurationMillis = 50
 
-private val FabGlassHighlight = Highlight(
+// Miuix 0.9.5-rc02 draws the former bloom highlight as a material edge stroke.
+private val FabGlassStroke = EdgeStroke(
     width = 1.dp,
-    alpha = 1f,
-    style = BloomStroke(
-        color = Color.White.copy(alpha = 0.16f),
-        innerBlurRadius = 2.0.dp,
-        primaryLight = LightSource(
-            position = LightPosition(0.5f, -0.3f, -0.05f),
-            color = Color.White,
-            intensity = 1f,
-        ),
-        secondaryLight = LightSource(
-            position = LightPosition(0.5f, 0.8f, -0.5f),
-            color = Color.White,
-            intensity = 0.4f,
-        ),
-        dualPeak = true,
-    ),
+    bevel = 2.dp,
+    color = Color.White.copy(alpha = 0.16f),
+    primary = EdgeLightSource(0.5f, -0.3f, -0.05f, intensity = 1f),
+    secondary = EdgeLightSource(0.5f, 0.8f, -0.5f, intensity = 0.4f),
+    peak = EdgePeak.Dual,
 )
 
 @Composable
@@ -169,8 +159,8 @@ private fun LiquidGlassFab(
                                 refractionAmount = 16.dp.toPx(),
                             )
                         },
-                        highlight = { FabGlassHighlight.copy(alpha = 0.75f) },
                         onDrawSurface = { drawRect(containerColor) },
+                        onDrawFront = { drawEdgeStroke(shape = shape, stroke = FabGlassStroke, alpha = 0.75f) },
                     )
                 } else {
                     Modifier

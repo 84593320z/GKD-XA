@@ -645,7 +645,6 @@ data class RawSubscription(
                         }
                     }
                 } catch (_: Exception) {
-                    LogUtils.d("位置表达式校验失败（正文已省略）")
                     null
                 }
             } else {
