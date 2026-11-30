@@ -3,7 +3,7 @@
   "versionName": "1.5.9",
   "changelog": "v1.5.9\n\n- 修复规则校验与手势参数边界\n- 加固 HTTPS 订阅、防降级和错误脱敏\n- 修正无障碍连接就绪与状态服务调度\n- 优化导航焦点、权限提醒及设置交互\n- 补充回归测试并强化发布 CI",
   "downloadUrl": "https://github.com/84593320z/GKD-XA/releases/download/v1.5.9/GKD-XA-v1.5.9.apk",
-  "fileSize": 0,
+  "fileSize": 5960206,
   "versionLogs": [
     {
       "name": "1.5.9",
@@ -165,5 +165,6 @@
       "code": 92,
       "desc": "- 全量 MIUIX 界面（顶栏模糊、悬浮底栏、液态玻璃 FAB）\n- 预测式返回开关；动态取色默认关闭\n- 订阅添加/修改/刷新时显示加载进度\n- 触发提示支持流体云 / 灵动岛实时通知，并可自定义存在时间"
     }
-  ]
+  ],
+  "sha256": "aea98bb59ee6a5de73d3d3f6be3b713013fde2ee8c3a88aa70788795566bcbec"
 }
