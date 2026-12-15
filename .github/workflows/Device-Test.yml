@@ -55,10 +55,23 @@ jobs:
           echo "EXPECTED_API=$api" >> "$GITHUB_ENV"
           sdkmanager "$image"
       - name: Create and boot emulator
+        env:
+          ANDROID_AVD_HOME: ${{ runner.temp }}/avd
         run: |
-          echo no | avdmanager create avd --force --name device-test --package "$IMAGE" --device pixel_2
+          set -euo pipefail
+          mkdir -p "$ANDROID_AVD_HOME"
+          avd_dir="$ANDROID_AVD_HOME/device-test.avd"
+          avdmanager create avd --force --name device-test --package "$IMAGE" --device pixel_2 --path "$avd_dir" <<< no
+          test -s "$avd_dir/config.ini"
+          # The CLI and the emulator may use different default AVD registries.
+          if [[ ! -f "$ANDROID_AVD_HOME/device-test.ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=%s\n' "$avd_dir" "$(cut -d ';' -f2 <<< "$IMAGE")" > "$ANDROID_AVD_HOME/device-test.ini"
+          fi
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx device-test
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-          "$ANDROID_HOME/emulator/emulator" -avd device-test -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect > emulator.log 2>&1 &
+          adb start-server
+          trap 'tail -n 60 emulator.log >&2' ERR
+          "$ANDROID_HOME/emulator/emulator" -avd device-test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
           timeout 180 adb wait-for-device
           timeout 360 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
           actual_api=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
