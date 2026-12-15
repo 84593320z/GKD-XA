@@ -63,6 +63,11 @@ jobs:
           avd_dir="$ANDROID_AVD_HOME/device-test.avd"
           avdmanager create avd --force --name device-test --package "$IMAGE" --device pixel_2 --path "$avd_dir" <<< no
           test -s "$avd_dir/config.ini"
+          # Newer Google APIs images can exhaust the Pixel 2 profile's default data partition.
+          if (( EXPECTED_API > 26 )); then
+            sed -i '/^disk\.dataPartition\.size[[:space:]]*=/d' "$avd_dir/config.ini"
+            printf '\ndisk.dataPartition.size=6144M\n' >> "$avd_dir/config.ini"
+          fi
           # The CLI and the emulator may use different default AVD registries.
           if [[ ! -f "$ANDROID_AVD_HOME/device-test.ini" ]]; then
             printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=%s\n' "$avd_dir" "$(cut -d ';' -f2 <<< "$IMAGE")" > "$ANDROID_AVD_HOME/device-test.ini"
@@ -74,6 +79,7 @@ jobs:
           "$ANDROID_HOME/emulator/emulator" -avd device-test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
           timeout 180 adb wait-for-device
           timeout 360 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
+          adb shell df -h /data
           actual_api=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
           serial=$(adb get-serialno)
           [[ "$serial" =~ ^emulator-[0-9]+$ ]]
