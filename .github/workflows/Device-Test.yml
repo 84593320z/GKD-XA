@@ -29,6 +29,8 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
+          # CLI 23.0 understands dotted API levels; older avdmanager can write android-0.
+          cmdline-tools-version: '16111833'
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
           packages: 'platform-tools platforms;android-37.0 platforms;android-37.2 build-tools;37.0.0 emulator'
@@ -78,9 +80,13 @@ jobs:
             emulator_options+=(-logcat '*:s init:w Watchdog:w SystemServer:e AndroidRuntime:e ShutdownThread:i RescueParty:w vold:e lmkd:w' -logcat-output "$RUNNER_TEMP/device-boot.log")
           fi
           # The CLI and the emulator may use different default AVD registries.
-          if [[ ! -f "$ANDROID_AVD_HOME/device-test.ini" ]]; then
-            printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=%s\n' "$avd_dir" "$(cut -d ';' -f2 <<< "$IMAGE")" > "$ANDROID_AVD_HOME/device-test.ini"
+          avd_ini="$ANDROID_AVD_HOME/device-test.ini"
+          platform=$(cut -d ';' -f2 <<< "$IMAGE")
+          if [[ ! -f "$avd_ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=%s\n' "$avd_dir" "$platform" > "$avd_ini"
           fi
+          # A wrong target can crash SurfaceFlinger even after boot_completed=1.
+          grep -Fx "target=$platform" "$avd_ini"
           "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx device-test
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           adb start-server
