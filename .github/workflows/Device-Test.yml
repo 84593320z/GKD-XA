@@ -54,6 +54,11 @@ jobs:
           echo "IMAGE=$image" >> "$GITHUB_ENV"
           echo "EXPECTED_API=$api" >> "$GITHUB_ENV"
           sdkmanager "$image"
+      - name: Build both test APKs before starting the emulator
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :gkd-app:assembleGkdDebug :gkd-app:assembleGkdDebugAndroidTest \
+            --no-configuration-cache --stacktrace
       - name: Create and boot emulator
         env:
           ANDROID_AVD_HOME: ${{ runner.temp }}/avd
@@ -63,10 +68,12 @@ jobs:
           avd_dir="$ANDROID_AVD_HOME/device-test.avd"
           avdmanager create avd --force --name device-test --package "$IMAGE" --device pixel_2 --path "$avd_dir" <<< no
           test -s "$avd_dir/config.ini"
+          emulator_options=()
           # Newer Google APIs images can exhaust the Pixel 2 profile's default data partition.
           if (( EXPECTED_API > 26 )); then
             sed -i '/^disk\.dataPartition\.size[[:space:]]*=/d' "$avd_dir/config.ini"
             printf '\ndisk.dataPartition.size=6144M\n' >> "$avd_dir/config.ini"
+            emulator_options=(-memory 4096 -cores 2)
           fi
           # The CLI and the emulator may use different default AVD registries.
           if [[ ! -f "$ANDROID_AVD_HOME/device-test.ini" ]]; then
@@ -76,9 +83,15 @@ jobs:
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           adb start-server
           trap 'tail -n 60 emulator.log >&2' ERR
-          "$ANDROID_HOME/emulator/emulator" -avd device-test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+          "$ANDROID_HOME/emulator/emulator" -avd device-test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect "${emulator_options[@]}" > emulator.log 2>&1 &
           timeout 180 adb wait-for-device
-          timeout 360 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
+          # ADB and the boot flag can outlive a restarting Android system server.
+          timeout 360 bash -o pipefail -c '
+            until adb shell getprop sys.boot_completed | grep -qx 1 &&
+                  adb shell am get-current-user | grep -Eq "^[0-9]+$" &&
+                  adb shell pm path android | grep -q "^package:"; do
+              sleep 2
+            done'
           adb shell df -h /data
           actual_api=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
           serial=$(adb get-serialno)
@@ -88,8 +101,7 @@ jobs:
           test "$actual_api" = "$EXPECTED_API"
       - name: Run device regressions
         run: |
-          chmod +x ./gradlew
-          ./gradlew :gkd-app:connectedGkdDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true --stacktrace
+          ./gradlew :gkd-app:connectedGkdDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true --no-configuration-cache --stacktrace
           python3 scripts/verify_device_tests.py gkd-app/build/outputs/androidTest-results/connected
           if [[ "$EXPECTED_API" =~ ^2[678]$ ]]; then
             bash scripts/check_legacy_downloads.sh
