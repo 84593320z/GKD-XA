@@ -68,12 +68,12 @@ jobs:
           avd_dir="$ANDROID_AVD_HOME/device-test.avd"
           avdmanager create avd --force --name device-test --package "$IMAGE" --device pixel_2 --path "$avd_dir" <<< no
           test -s "$avd_dir/config.ini"
-          emulator_options=()
-          # Newer Google APIs images can exhaust the Pixel 2 profile's default data partition.
+          emulator_options=(-gpu swiftshader_indirect)
+          # Keep the latest image, but avoid Vulkan on headless software-only runners.
           if (( EXPECTED_API > 26 )); then
             sed -i '/^disk\.dataPartition\.size[[:space:]]*=/d' "$avd_dir/config.ini"
-            printf '\ndisk.dataPartition.size=6144M\n' >> "$avd_dir/config.ini"
-            emulator_options=(-memory 4096 -cores 2)
+            printf '\ndisk.dataPartition.size=10G\n' >> "$avd_dir/config.ini"
+            emulator_options=(-gpu software -feature -Vulkan -memory 4096 -cores 4)
           fi
           # The CLI and the emulator may use different default AVD registries.
           if [[ ! -f "$ANDROID_AVD_HOME/device-test.ini" ]]; then
@@ -83,14 +83,27 @@ jobs:
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           adb start-server
           trap 'tail -n 60 emulator.log >&2' ERR
-          "$ANDROID_HOME/emulator/emulator" -avd device-test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect "${emulator_options[@]}" > emulator.log 2>&1 &
+          "$ANDROID_HOME/emulator/emulator" -avd device-test -no-window -no-audio -no-boot-anim -no-snapshot "${emulator_options[@]}" > emulator.log 2>&1 &
           timeout 180 adb wait-for-device
-          # ADB and the boot flag can outlive a restarting Android system server.
+          trap 'timeout 15 adb logcat -b crash -d -t 150 > device-crash.log || true' ERR
+          # First boot can report ready just before system_server restarts. Require
+          # the same responsive process for a full minute on the latest image.
           timeout 360 bash -o pipefail -c '
-            until adb shell getprop sys.boot_completed | grep -qx 1 &&
-                  adb shell am get-current-user | grep -Eq "^[0-9]+$" &&
-                  adb shell pm path android | grep -q "^package:"; do
-              sleep 2
+            last_pid= since=0
+            while :; do
+              if pid=$(adb shell pidof system_server) && [[ $pid =~ ^[0-9]+$ ]] &&
+                 adb shell getprop sys.boot_completed | grep -qx 1 &&
+                 adb shell am get-current-user | grep -Eq "^[0-9]+$" &&
+                 adb shell pm path android | grep -q "^package:"; then
+                if [[ $pid != "$last_pid" ]]; then
+                  last_pid=$pid
+                  since=$SECONDS
+                fi
+                if (( EXPECTED_API == 26 || SECONDS - since >= 60 )); then break; fi
+              else
+                last_pid=
+              fi
+              sleep 5
             done'
           adb shell df -h /data
           actual_api=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
@@ -101,8 +114,11 @@ jobs:
           test "$actual_api" = "$EXPECTED_API"
       - name: Run device regressions
         run: |
+          # Only collect crash diagnostics on failure, before the cold-start probe.
+          trap 'timeout 15 adb logcat -b crash -d -t 150 > device-crash.log || true' ERR
           ./gradlew :gkd-app:connectedGkdDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true --no-configuration-cache --stacktrace
           python3 scripts/verify_device_tests.py gkd-app/build/outputs/androidTest-results/connected
+          trap - ERR
           if [[ "$EXPECTED_API" =~ ^2[678]$ ]]; then
             bash scripts/check_legacy_downloads.sh
           fi
@@ -115,4 +131,5 @@ jobs:
             **/build/outputs/androidTest-results/**
             **/build/reports/androidTests/**
             emulator.log
+            device-crash.log
           if-no-files-found: warn
