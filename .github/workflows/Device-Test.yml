@@ -69,11 +69,13 @@ jobs:
           avdmanager create avd --force --name device-test --package "$IMAGE" --device pixel_2 --path "$avd_dir" <<< no
           test -s "$avd_dir/config.ini"
           emulator_options=(-gpu swiftshader_indirect)
-          # Keep the latest image, but avoid Vulkan on headless software-only runners.
+          # Match the tested, disposable 16 KiB AVD. Its overlay lasts for the whole job.
           if (( EXPECTED_API > 26 )); then
             sed -i '/^disk\.dataPartition\.size[[:space:]]*=/d' "$avd_dir/config.ini"
             printf '\ndisk.dataPartition.size=10G\n' >> "$avd_dir/config.ini"
-            emulator_options=(-gpu software -feature -Vulkan -memory 4096 -cores 4)
+            emulator_options+=(-read-only -no-cache -memory 4096 -cores 2)
+            # The guest crash buffer is lost on reboot. Preserve only system boot events.
+            emulator_options+=(-logcat '*:s init:w Watchdog:w SystemServer:e AndroidRuntime:e ShutdownThread:i RescueParty:w vold:e lmkd:w' -logcat-output "$RUNNER_TEMP/device-boot.log")
           fi
           # The CLI and the emulator may use different default AVD registries.
           if [[ ! -f "$ANDROID_AVD_HOME/device-test.ini" ]]; then
@@ -82,10 +84,17 @@ jobs:
           "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx device-test
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           adb start-server
-          trap 'tail -n 60 emulator.log >&2' ERR
+          boot_failed() {
+            df -h "$avd_dir"
+            if [[ -f "$RUNNER_TEMP/device-boot.log" ]]; then
+              tail -n 500 "$RUNNER_TEMP/device-boot.log" > device-boot.log
+            fi
+            timeout 15 adb logcat -b crash -d -t 150 > device-crash.log || true
+          }
+          trap boot_failed ERR
+          df -h "$avd_dir"
           "$ANDROID_HOME/emulator/emulator" -avd device-test -no-window -no-audio -no-boot-anim -no-snapshot "${emulator_options[@]}" > emulator.log 2>&1 &
           timeout 180 adb wait-for-device
-          trap 'timeout 15 adb logcat -b crash -d -t 150 > device-crash.log || true' ERR
           # First boot can report ready just before system_server restarts. Require
           # the same responsive process for a full minute on the latest image.
           timeout 360 bash -o pipefail -c '
@@ -131,5 +140,6 @@ jobs:
             **/build/outputs/androidTest-results/**
             **/build/reports/androidTests/**
             emulator.log
+            device-boot.log
             device-crash.log
           if-no-files-found: warn
