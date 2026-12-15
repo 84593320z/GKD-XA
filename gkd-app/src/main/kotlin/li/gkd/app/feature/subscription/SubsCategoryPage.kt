@@ -98,7 +98,7 @@ fun SubsCategoryPage(route: SubsCategoryRoute) {
                                     { setSelected(CategorySetting.FollowSubscription) })
                                 GkBatchActionMenuItem(UiStrings.action_turn_on, dismiss,
                                     { setSelected(CategorySetting.Enabled) })
-                                GkBatchActionMenuItem(UiStrings.action_close, dismiss,
+                                GkBatchActionMenuItem(UiStrings.action_turn_off, dismiss,
                                     { setSelected(CategorySetting.Disabled) })
                                 GkBatchActionMenuItem(UiStrings.category_use_group_default, dismiss,
                                     { setSelected(CategorySetting.GroupDefault) })

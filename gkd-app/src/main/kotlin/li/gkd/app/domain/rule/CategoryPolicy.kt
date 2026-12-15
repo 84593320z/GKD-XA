@@ -5,11 +5,14 @@ import li.gkd.app.data.RawSubscription
 import li.gkd.app.data.edit
 import li.gkd.db.SubsCategoryConfig
 
-enum class CategorySetting(val label: String, val description: String) {
-    FollowSubscription(UiStrings.category_follow_subscription, UiStrings.category_follow_subscription_description),
-    Enabled(UiStrings.category_enabled, UiStrings.category_enabled_description),
-    Disabled(UiStrings.category_disabled, UiStrings.category_disabled_description),
-    GroupDefault(UiStrings.category_use_group_default, UiStrings.category_use_group_default_description),
+enum class CategorySetting(private val labelText: () -> String, private val detailText: () -> String) {
+    FollowSubscription(UiStrings::category_follow_subscription, UiStrings::category_follow_subscription_description),
+    Enabled(UiStrings::category_enabled, UiStrings::category_enabled_description),
+    Disabled(UiStrings::category_disabled, UiStrings::category_disabled_description),
+    GroupDefault(UiStrings::category_use_group_default, UiStrings::category_use_group_default_description);
+
+    val label: String get() = labelText()
+    val description: String get() = detailText()
 }
 
 object CategoryPolicy {

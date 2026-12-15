@@ -36,7 +36,10 @@ import androidx.compose.ui.unit.dp
 import li.gkd.app.META
 import li.gkd.app.MainViewModel
 import li.gkd.app.data.RawSubscription
+import li.gkd.app.data.backup.isRecoveryPlaceholderFor
+import li.gkd.app.data.subscription.SubscriptionUrlPolicy
 import li.gkd.app.text.UiStrings
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.ui.style.GkUi
 import li.gkd.app.util.TimeUtils.formatTimeAgo
 import li.gkd.app.util.TimeUtils.throttle
@@ -46,6 +49,9 @@ import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
+// Never show the synthetic version or the name stored under an earlier locale.
+internal fun pendingSubscriptionName(item: SubsItem, subscription: RawSubscription?): String? =
+    if (subscription?.isRecoveryPlaceholderFor(item) == true) UiStrings.backup_more_pending_name(item.id) else null
 
 @Composable
 fun SubsItemCard(
@@ -67,6 +73,8 @@ fun SubsItemCard(
     onSelectedChange: (() -> Unit)? = null,
 ) {
     val mainVm = MainViewModel.requireCurrent()
+    val pendingName = pendingSubscriptionName(subsItem, subscription)
+    val showName = pendingName ?: subscription?.name ?: UiStrings.subscription_id_description(subsItem.id)
     val dragged by interactionSource.collectIsDraggedAsState()
     val onClick = {
         if (!dragged) {
@@ -112,8 +120,9 @@ fun SubsItemCard(
                     },
                 )
                 .semantics {
-                    stateDescription = when {
-                        isSelectedMode -> if (isSelected) UiStrings.selected else UiStrings.not_selected
+                    stateDescription = if (isSelectedMode) {
+                        if (isSelected) UiStrings.subscription_selected_state else UiStrings.subscription_unselected_state
+                    } else when {
                         !matchingEnabled -> UiStrings.subscription_switch_paused_description
                         else -> if (subsItem.enable) UiStrings.enabled else UiStrings.disabled
                     }
@@ -152,13 +161,15 @@ fun SubsItemCard(
                 if (subscription != null) {
                     Text(
                         modifier = Modifier.semantics {
-                            contentDescription = "订阅顺序：$index, 订阅名称 ${subscription.name}"
+                            contentDescription = UiStrings.subscription_order_description(index, showName)
                         },
-                        text = "$index. ${subscription.name}",
+                        text = UiStrings.backup_more_indexed_name(index, showName),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         style = MiuixTheme.textStyles.body1,
                     )
+                }
+                if (subscription != null && pendingName == null) {
                     Text(
                         text = subscription.numText,
                         style = MiuixTheme.textStyles.body2,
@@ -172,7 +183,7 @@ fun SubsItemCard(
                             if (subscription.author != null) {
                                 Text(
                                     modifier = Modifier.semantics {
-                                        contentDescription = "作者 ${subscription.author}"
+                                        contentDescription = UiStrings.author_description(subscription.author)
                                     },
                                     text = subscription.author,
                                     style = MiuixTheme.textStyles.footnote1,
@@ -183,9 +194,9 @@ fun SubsItemCard(
                             }
                             Text(
                                 modifier = Modifier.semantics {
-                                    contentDescription = "订阅版本号 ${subscription.version}"
+                                    contentDescription = UiStrings.subscription_version_description(subscription.version)
                                 },
-                                text = "v" + (subscription.version.toString()),
+                                text = UiStrings.version_prefixed(subscription.version),
                                 style = MiuixTheme.textStyles.footnote1,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             )
@@ -200,16 +211,16 @@ fun SubsItemCard(
                         val timeStr = formatTimeAgo(subsItem.mtime)
                         Text(
                             modifier = Modifier.semantics {
-                                contentDescription = "更新时间 $timeStr"
+                                contentDescription = UiStrings.update_time_description(timeStr)
                             },
                             text = timeStr,
                             style = MiuixTheme.textStyles.footnote1,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )
                     }
-                } else {
+                } else if (subscription == null) {
                     Text(
-                        text = "id=${subsItem.id}",
+                        text = showName,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
@@ -221,15 +232,25 @@ fun SubsItemCard(
                         MiuixTheme.colorScheme.onSurfaceVariantSummary
                     }
                     Text(
-                        text = loadError?.message
-                            ?: if (refreshing) "加载中…" else "文件不存在",
+                        text = when {
+                            loadError != null -> safeUiErrorMessage(loadError, UiStrings.subscription_load_failed)
+                            refreshing -> UiStrings.loading_progress
+                            else -> UiStrings.file_missing
+                        },
                         style = MiuixTheme.textStyles.body2,
                         color = color
                     )
                 }
+                if (SubscriptionUrlPolicy.needsHttpsUpgradeNotice(subsItem)) {
+                    Text(
+                        text = UiStrings.subscription_legacy_http_https_notice,
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.error
+                    )
+                }
                 if (refreshError != null) {
                     Text(
-                        text = "更新错误：${refreshError.message ?: UiStrings.data_load_failed}",
+                        text = UiStrings.update_error_detail(safeUiErrorMessage(refreshError, UiStrings.data_load_failed)),
                         style = MiuixTheme.textStyles.body2,
                         color = MiuixTheme.colorScheme.error
                     )
@@ -237,7 +258,7 @@ fun SubsItemCard(
             }
             Box(
                 Modifier.width(68.dp).heightIn(min = GkUi.MinTouchTarget)
-                    .semantics { contentDescription = subscription?.name ?: subsItem.id.toString() }
+                    .semantics { contentDescription = showName }
                     .then(if (isSelectedMode) Modifier else Modifier.toggleable(
                         value = subsItem.enable,
                         role = Role.Switch,

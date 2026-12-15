@@ -1,11 +1,21 @@
 package li.gkd.app.service
 
+import li.gkd.app.notif.ForegroundNotificationKey
+import li.gkd.app.notif.NotificationCatalog
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StatusServiceLifecycleTest {
+    @Test
+    fun statusUpdateReusesTheBootstrapNotificationIdAndChannel() {
+        val status = NotificationCatalog.status(title = "GKD", text = "Running")
+
+
+        assertEquals(ForegroundNotificationKey.Status.id, status.id)
+        assertEquals(ForegroundNotificationKey.Status.channel, status.channel)
+    }
     @Test
     fun bootWakeRetentionDependsOnSettingsNotCurrentServiceRunningState() {
         assertTrue(

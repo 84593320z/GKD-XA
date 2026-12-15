@@ -66,6 +66,19 @@ class RuleRuntimeQueueTest {
     }
 
     @Test
+    fun abortedQueryCoalescesPendingStateWakeupsIntoOneNextPass() {
+        val wakeup = QueryWakeup<QueryRequest<String>> { a, b -> a.merge(b) }
+        val active = QueryRequest<String>(byEvent = true, byForced = false, normal = true, delayRules = emptySet())
+        val followUp = QueryRequest<String>(byEvent = true, byForced = false, normal = true, delayRules = emptySet())
+        assertTrue(wakeup.request(active))
+        assertEquals(active, wakeup.takeOrFinish())
+        assertFalse(wakeup.request(followUp))
+        assertFalse(wakeup.request(followUp))
+        assertEquals(followUp, wakeup.takeOrFinish())
+        assertNull(wakeup.takeOrFinish())
+    }
+
+    @Test
     fun racingExitAndProducerAlwaysRetainEitherTheCurrentOrANewReservation() {
         val workers = Executors.newFixedThreadPool(2)
         try {

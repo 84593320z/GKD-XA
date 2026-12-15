@@ -53,10 +53,10 @@
 -keep class org.lsposed.hiddenapibypass.** { *; }
 
 # Ktor 使用 ServiceLoader / 反射加载引擎与序列化器
--keep class io.ktor.** { *; }
+
 -keepclassmembers class io.ktor.** { volatile <fields>; }
 -dontwarn io.ktor.**
--keep class kotlinx.coroutines.** { *; }
+
 -dontwarn kotlinx.coroutines.**
 
 # Room 生成的实现类由反射按名字加载

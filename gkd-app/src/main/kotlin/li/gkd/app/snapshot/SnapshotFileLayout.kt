@@ -5,6 +5,9 @@ import java.io.IOException
 import java.nio.file.Files as NioFiles
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.attribute.BasicFileAttributes
+
+private val replacementSuffix = Regex("replace-[0-9a-fA-F-]{36}|-?\\d+\\.tmp")
 
 class SnapshotFileLayout(
     val rootDirectory: File,
@@ -27,6 +30,17 @@ class SnapshotFileLayout(
             get() = snapshotFile.isFile && snapshotFile.length() > 0 &&
                 validScreenshotFile != null
 
+        // UI path selection only sniffs headers. Never use that heuristic to discard a backup.
+        internal val canDiscardStagedDirectory: Boolean
+            get() = NioFiles.isRegularFile(snapshotFile.toPath(), NOFOLLOW_LINKS) &&
+                snapshotFile.length() > 0 && hasCompletePublishedImage(webpFile.recoveryImageStatus())
+
+        // A legacy copy must not mask an unreadable or corrupt newly published WebP.
+        private fun hasCompletePublishedImage(webpStatus: RecoveryImage): Boolean =
+            webpStatus == RecoveryImage.COMPLETE ||
+                (NioFiles.notExists(webpFile.toPath(), NOFOLLOW_LINKS) &&
+                    legacyPngFile.recoveryImageStatus() == RecoveryImage.COMPLETE)
+
         private val validScreenshotFile: File?
             get() = when {
                 webpFile.hasSupportedImageHeader() -> webpFile
@@ -34,27 +48,45 @@ class SnapshotFileLayout(
                 else -> null
             }
 
+        private fun children(): Array<File> =
+            directory.listFiles() ?: throw IOException("Unable to list snapshot files")
+
+        private fun isReplacementArtifact(child: File): Boolean {
+            val prefix = ".$id.webp."
+            if (!child.name.startsWith(prefix) || !replacementSuffix.matches(child.name.removePrefix(prefix))) {
+                return false
+            }
+            // Unlike isRegularFile(), propagate a failed stat instead of authorizing cleanup.
+            return NioFiles.readAttributes(child.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS).isRegularFile
+        }
+
+        // Either an original or a temp may be the only complete image. Never decode during pruning.
+        internal val hasUnresolvedScreenshotReplacement: Boolean
+            get() = !NioFiles.notExists(directory.toPath(), NOFOLLOW_LINKS) && children().any(::isReplacementArtifact)
+
         /** Recover originals staged by older versions before looking at the published image. */
         internal suspend fun recoverInterruptedScreenshotReplacement(invalidateUpload: suspend () -> Unit) {
             if (!directory.isDirectory) return
-            val children = directory.listFiles() ?: throw IOException("Unable to list snapshot files")
-            val replacements = children.filter { child ->
-                child.name.startsWith(".$id.webp.replace-") &&
-                    child.name.removePrefix(".$id.webp.replace-").matches(Regex("[0-9a-fA-F-]{36}")) &&
-                    NioFiles.isRegularFile(child.toPath(), NOFOLLOW_LINKS)
-            }
+            val artifacts = children().filter(::isReplacementArtifact)
+            if (artifacts.isEmpty()) return
+            val (temps, replacements) = artifacts.partition { it.name.endsWith(".tmp") }
+
+            var published = webpFile.recoveryImageStatus()
             if (replacements.isNotEmpty()) {
                 invalidateUpload()
-                if (!webpFile.hasSupportedImageHeader()) {
-                    val original = replacements.filter { it.hasSupportedImageHeader() }.maxByOrNull { it.lastModified() }
-                    if (original != null) NioFiles.move(original.toPath(), webpFile.toPath(), ATOMIC_MOVE)
+                if (published == RecoveryImage.MISSING_OR_CORRUPT) {
+                    val original = replacements.sortedByDescending { it.lastModified() }
+                        .firstOrNull { it.recoveryImageStatus() == RecoveryImage.COMPLETE }
+                    if (original != null) {
+                        NioFiles.move(original.toPath(), webpFile.toPath(), ATOMIC_MOVE)
+                        published = webpFile.recoveryImageStatus()
+                    }
                 }
-                // Keep any remaining original until we have a readable published WebP.
-                if (webpFile.hasSupportedImageHeader()) replacements.forEach { it.delete() }
+                if (published == RecoveryImage.COMPLETE) replacements.forEach { it.delete() }
             }
-            val tempName = Regex("\\.$id\\.webp\\.-?\\d+\\.tmp")
-            children.filter { tempName.matches(it.name) &&
-                NioFiles.isRegularFile(it.toPath(), NOFOLLOW_LINKS) }.forEach { it.delete() }
+            if (temps.isNotEmpty() && hasCompletePublishedImage(published)) {
+                temps.forEach { it.delete() }
+            }
         }
     }
 

@@ -109,7 +109,7 @@ class ButtonService : OverlayWindowService(
                 menuOpenFlow.value = false
             }
             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
-            MenuItem("关闭悬浮球", GkIcons.Close) {
+            MenuItem(UiStrings.button_menu_close, GkIcons.Close) {
                 stopSelf()
             }
         }

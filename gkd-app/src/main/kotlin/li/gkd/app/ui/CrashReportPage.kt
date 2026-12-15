@@ -39,6 +39,7 @@ import li.gkd.app.ui.component.GkPageScaffold
 import li.gkd.app.ui.component.GkTopAppBar
 import li.gkd.app.ui.component.rememberListScrollState
 import li.gkd.app.ui.share.launchUi
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.ui.style.GkUi
 import li.gkd.app.ui.style.scaffoldPadding
 import li.gkd.app.ui.style.surfaceCardColors
@@ -155,7 +156,8 @@ fun CrashReportPage() {
                     }
                 } else if (crashDataList.isEmpty()) {
                     GkEmptyState(
-                        text = (crashDataState as? Loadable.Failure)?.cause?.message
+                        text = (crashDataState as? Loadable.Failure)?.cause
+                            ?.let { safeUiErrorMessage(it, UiStrings.data_load_failed) }
                             ?: UiStrings.crash_reports_empty,
                     )
                 }

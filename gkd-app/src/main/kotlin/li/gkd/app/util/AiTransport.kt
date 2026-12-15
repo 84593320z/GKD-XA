@@ -15,7 +15,7 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -26,6 +26,7 @@ import kotlinx.serialization.json.contentOrNull
 import li.gkd.app.data.settings.AiConfig
 import li.gkd.app.data.settings.AiEndpointMode
 import java.io.ByteArrayOutputStream
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 internal data class AiReply(val content: String, val truncated: Boolean = false, val interrupted: Boolean = false)
@@ -33,6 +34,19 @@ internal data class AiReply(val content: String, val truncated: Boolean = false,
 /** Error bodies can contain the entire prompt or credentials; only classifications escape. */
 internal class AiHttpFailure(val status: Int, val tokenLimit: Boolean, val thinking: Boolean) :
     Exception("HTTP $status")
+
+internal enum class AiHttpFailureKind { Authentication, Balance, RateLimit, Endpoint, TokenLimit, Provider, Unknown }
+
+internal val AiHttpFailure.kind: AiHttpFailureKind
+    get() = when {
+        tokenLimit -> AiHttpFailureKind.TokenLimit
+        status == 401 || status == 403 -> AiHttpFailureKind.Authentication
+        status == 402 -> AiHttpFailureKind.Balance
+        status == 429 -> AiHttpFailureKind.RateLimit
+        status == 404 -> AiHttpFailureKind.Endpoint
+        status in 500..599 -> AiHttpFailureKind.Provider
+        else -> AiHttpFailureKind.Unknown
+    }
 
 internal data class AiResponseLimits(
     val bodyBytes: Int = 4 * 1024 * 1024,
@@ -79,7 +93,7 @@ internal class AiTransport(
         }
     }
 
-    suspend fun post(config: AiConfig, body: String): AiReply = withTimeout(limits.deadlineMillis) {
+    suspend fun post(config: AiConfig, body: String): AiReply = withAiDeadline {
         require(!AiApiUrls.isPublicHttpUrl(config.apiUrl)) { AiApiUrls.PUBLIC_HTTP_HINT }
         client.preparePost(AiApiUrls.buildApiEndpoint(config)) {
             applyAiHeaders(config)
@@ -101,7 +115,7 @@ internal class AiTransport(
         }
     }
 
-    suspend fun models(config: AiConfig): String = withTimeout(limits.deadlineMillis) {
+    suspend fun models(config: AiConfig): String = withAiDeadline {
         require(!AiApiUrls.isPublicHttpUrl(config.apiUrl)) { AiApiUrls.PUBLIC_HTTP_HINT }
         client.prepareGet(AiApiUrls.resolveModelsEndpoint(config.apiUrl, config.protocol)) {
             applyAiHeaders(config)
@@ -123,12 +137,17 @@ internal class AiTransport(
         status in setOf(400, 422) && AiThinkingUtils.isThinkingRejection(Exception(body)),
     )
 
+    private suspend fun <T : Any> withAiDeadline(block: suspend () -> T): T =
+        withTimeoutOrNull(limits.deadlineMillis) { block() }
+            ?: throw SocketTimeoutException("AI request deadline exceeded")
+
     private suspend fun readChunks(channel: ByteReadChannel, consume: (ByteArray, Int) -> Boolean) {
         val buffer = ByteArray(8192)
         var total = 0L
         while (true) {
             currentCoroutineContext().ensureActive()
-            val size = withTimeout(limits.idleMillis) { channel.readAvailable(buffer) }
+            val size = withTimeoutOrNull(limits.idleMillis) { channel.readAvailable(buffer) }
+                ?: throw SocketTimeoutException("AI response idle timeout")
             if (size < 0) break
             total += size
             check(total <= limits.bodyBytes) { "AI response exceeds size limit" }

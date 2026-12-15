@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import li.gkd.app.MainViewModel
 import li.gkd.app.core.state.Loadable
 import li.gkd.app.text.UiStrings
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.ui.style.GkUi
 import li.gkd.app.ui.style.scaffoldPadding
 import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
@@ -44,7 +45,7 @@ fun <T : Any> GkSubscriptionPageContent(
     when (val current = if (retainContent) lastReady ?: state else state) {
         Loadable.Loading -> SubscriptionStatePage()
         is Loadable.Failure -> SubscriptionStatePage(
-            message = current.cause.message ?: UiStrings.subscription_load_failed,
+            message = safeUiErrorMessage(current.cause, UiStrings.subscription_load_failed),
         )
 
         is Loadable.Ready -> content(current.value)

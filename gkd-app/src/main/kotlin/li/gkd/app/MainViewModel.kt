@@ -3,6 +3,7 @@ package li.gkd.app
 import android.content.Intent
 import android.net.Uri
 import androidx.annotation.MainThread
+import androidx.lifecycle.SavedStateHandle
 import li.gkd.app.platform.lifecycle.RuntimeStateSynchronizer
 import li.gkd.app.platform.service.ServiceController
 import top.yukonga.miuix.kmp.nav.core.NavBackStack
@@ -13,7 +14,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -23,9 +23,12 @@ import li.gkd.app.a11y.useEnabledA11yServicesFlow
 import li.gkd.app.data.CrashData
 import li.gkd.app.data.RawSubscription
 import li.gkd.app.data.appinfo.AppInfoRepository
+import li.gkd.app.data.backup.BackupImportResult
 import li.gkd.app.data.backup.BackupManager
+import li.gkd.app.notif.aiRuleReviewRoute
 import li.gkd.app.data.trimCrashDataFiles
 import li.gkd.app.entry.EntryActivity
+import li.gkd.app.entry.EntrySourceTokens
 import li.gkd.app.entry.OpenFileActivity
 import li.gkd.app.priv.AutomationService
 import li.gkd.app.priv.privilegeContextFlow
@@ -37,6 +40,7 @@ import li.gkd.app.store.AppStore
 import li.gkd.app.store.FileStateStore
 import li.gkd.app.store.AppStore.storeFlow
 import li.gkd.app.feature.settings.AdvancedPageRoute
+import li.gkd.app.feature.settings.ai.bindAiProviderEditorState
 import li.gkd.app.ui.CrashReportRoute
 import li.gkd.app.ui.PrivilegeServiceRoute
 import li.gkd.app.feature.snapshot.SnapshotPageRoute
@@ -54,7 +58,10 @@ import li.gkd.app.ui.home.HomeRoute
 import li.gkd.app.ui.share.BaseViewModel
 import li.gkd.app.ui.share.ActivityResultRequests
 import li.gkd.app.ui.share.launchUi
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.ui.share.DeletionTarget
+import li.gkd.app.ui.share.WhileUiSubscribed
+import li.gkd.app.ui.share.debounceAfterFirst
 import li.gkd.app.util.AutomatorModeOption
 import li.gkd.app.util.LogUtils
 import li.gkd.app.util.ShortUrlSet
@@ -78,7 +85,27 @@ data class PageScrollResetRequest(
     val navItem: BottomNavItem,
 )
 
-class MainViewModel : BaseViewModel() {
+internal fun backupImportResultMessage(result: BackupImportResult): String {
+    val conflicts = result.conflictingSubscriptions
+    val pendingCount = result.pendingRefreshItems.size
+    if (result.refreshError == null && conflicts.isEmpty() && pendingCount == 0) {
+        return if (result.skippedCount > 0) UiStrings.backup_import_skipped_config_count(result.skippedCount)
+        else UiStrings.import_success
+    }
+    return buildList {
+        add(if (result.refreshError != null) UiStrings.backup_import_refresh_failed else UiStrings.import_success)
+        if (conflicts.isNotEmpty()) add(UiStrings.backup_import_conflict_count(conflicts.size))
+        if (result.skippedCount > 0) add(UiStrings.backup_import_skipped_config_count_only(result.skippedCount))
+        if (pendingCount > 0) add(UiStrings.backup_import_pending_refresh(pendingCount))
+        // Keep all counts visible before the bounded sample of archive-provided names.
+        if (conflicts.isNotEmpty()) add(conflicts.joinToString(limit = 5, truncated = "…") { name ->
+            val label = name.take(64).replace('\n', ' ').replace('\r', ' ')
+            if (label.length < name.length) "$label…" else label
+        })
+    }.joinToString("\n")
+}
+
+class MainViewModel(savedStateHandle: SavedStateHandle) : BaseViewModel() {
     companion object {
         private var tempTermsAccepted = false
         private var currentInstance: MainViewModel? = null
@@ -213,10 +240,12 @@ class MainViewModel : BaseViewModel() {
 
     val subsSheet = SubsSheetState()
 
-    val appOrderListState = Db.actionLogDao.queryLatestUniqueAppIds().stateLoadable()
+    // 只给应用列表等页面排序用，没有页面在看时停止查询
+    val appOrderListState = Db.actionLogDao.queryLatestUniqueAppIds()
+        .stateLoadable(WhileUiSubscribed)
     val appVisitOrderMapState = Db.appLastVisitDao.query().map {
         it.mapIndexed { i, appId -> appId to i }.toMap()
-    }.debounce(500).stateLoadable()
+    }.debounceAfterFirst(500).stateLoadable(WhileUiSubscribed)
 
     val ruleGroupState = RuleGroupState(this)
     val ruleControlDialog = li.gkd.app.feature.subscription.RuleControlDialogState()
@@ -257,6 +286,11 @@ class MainViewModel : BaseViewModel() {
 
     val tabFlow: StateFlow<Int>
         field = MutableStateFlow(BottomNavItem.Dashboard.key)
+
+    init {
+        bindAiProviderEditorState(savedStateHandle, backStack, { tabFlow.value }, ::setTab)
+    }
+
     val pageScrollResetRequestFlow: StateFlow<PageScrollResetRequest?>
         field = MutableStateFlow(null)
     private var nextPageScrollResetRequestId = 0L
@@ -307,6 +341,11 @@ class MainViewModel : BaseViewModel() {
                 else -> notFoundToast()
             }
 
+            "rules" -> {
+                val route = aiRuleReviewRoute(uri)
+                if (route == null) notFoundToast() else navigatePage(route)
+            }
+
             "invoke" -> when (uri.path) {
                 "/1" -> IntentUtils.openWeChatScaner()
                 else -> notFoundToast()
@@ -316,28 +355,54 @@ class MainViewModel : BaseViewModel() {
         }
     }
 
-    fun handleIntent(intent: Intent) = scope.launchUi {
-        LogUtils.d(intent)
+    internal suspend fun handleIntent(intent: Intent): LaunchIntentDispatchOutcome {
+        val nonce = intent.getStringExtra(EntrySourceTokens.EXTRA_NONCE)
+        intent.removeExtra(EntrySourceTokens.EXTRA_NONCE)
+        val source = EntrySourceTokens.consume(nonce)
         val uri = intent.data?.normalizeScheme()
-        val source = intent.getStringExtra(EntryActivity.activityNavSourceName)
-        if (uri?.scheme == "gkd") {
-            handleGkdUri(uri)
-        } else if (source == OpenFileActivity::class.jvmName && uri != null) {
-            if (!dialogRequests.confirm(
-                    title = UiStrings.backup_import_label,
-                    text = UiStrings.backup_import_confirmation,
-                )
-            ) {
-                return@launchUi
+        return when {
+            uri?.scheme == "gkd" -> {
+                handleGkdUri(uri)
+                LaunchIntentDispatchOutcome.ACCEPTED
             }
-            toast(UiStrings.backup_import_progress)
-            val result = withContext(Dispatchers.IO) { BackupManager.importData(uri) }
-            toast(when {
-                result.refreshError != null -> "备份已导入，但刷新失败，请重启应用"
-                result.skippedCount > 0 -> UiStrings.backup_import_skipped_config_count(result.skippedCount)
-                else -> UiStrings.import_success
-            })
+            source == OpenFileActivity::class.jvmName && uri != null -> {
+                if (importBackup(uri)) LaunchIntentDispatchOutcome.ACCEPTED
+                else LaunchIntentDispatchOutcome.USER_CANCELLED
+            }
+            else -> LaunchIntentDispatchOutcome.ACCEPTED
         }
+    }
+
+    /** Shared preview and consent path for external-open and Settings picker imports. */
+    suspend fun importBackup(uri: Uri): Boolean {
+        val result = BackupManager.importWithConsent(
+            uri = uri,
+            confirmImport = { preview ->
+                dialogRequests.confirm(
+                    title = UiStrings.backup_import_label,
+                    text = UiStrings.backup_more_import_preview(
+                        UiStrings.backup_import_confirmation,
+                        BackupManager.importPreviewDisclosure(preview),
+                    ),
+                )
+            },
+            confirmAi = {
+                dialogRequests.confirm(
+                    title = UiStrings.backup_import_label,
+                    text = BackupManager.aiImportConsentDisclosure,
+                    confirmText = UiStrings.backup_import_ai_confirm,
+                    dismissText = UiStrings.backup_import_ai_keep,
+                )
+            },
+            beforeApply = { toast(UiStrings.backup_import_progress) },
+        ) ?: return false
+        val message = backupImportResultMessage(result)
+        if (result.conflictingSubscriptions.isNotEmpty() || result.pendingRefreshItems.isNotEmpty() || result.refreshError != null) {
+            dialogRequests.showMessage(title = UiStrings.backup_import_label, text = message)
+        } else {
+            toast(message)
+        }
+        return true
     }
 
     val termsAcceptedFlow: StateFlow<Boolean>
@@ -393,7 +458,7 @@ class MainViewModel : BaseViewModel() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                toast(UiStrings.automation_state_check_failed(e.message))
+                toast(UiStrings.automation_state_check_failed(safeUiErrorMessage(e)))
                 LogUtils.d("detect automation state failed", e)
                 return@launch
             }

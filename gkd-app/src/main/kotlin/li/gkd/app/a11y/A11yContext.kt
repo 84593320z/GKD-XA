@@ -7,6 +7,7 @@ import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
 import li.gkd.app.META
 import li.gkd.app.data.ResolvedRule
+import li.gkd.app.domain.rule.BoundedBlockingOutcome
 import li.gkd.app.domain.rule.queryRuleConditions
 import li.gkd.app.priv.toHidden
 import li.gkd.selector.FastQuery
@@ -25,6 +26,26 @@ private fun List<Any>.getInt(i: Int = 0) = get(i) as Int
 
 private const val MAX_CACHE_SIZE = MAX_DESCENDANTS_SIZE
 
+internal data class A11yContextQueryResult(
+    val node: AccessibilityNodeInfo?,
+    val rootReadOutcome: BoundedBlockingOutcome<AccessibilityNodeInfo>?,
+    val rootAttemptBudgetExhausted: Boolean = false,
+)
+
+/** A clear invalidates an in-flight read even when the cache was already empty. */
+internal class RootNodeCache {
+    class Snapshot(val node: AccessibilityNodeInfo?)
+
+    private val current = atomic(Snapshot(null))
+    val snapshot: Snapshot get() = current.value
+    var value: AccessibilityNodeInfo?
+        get() = snapshot.node
+        set(node) { current.value = Snapshot(node) }
+
+    fun replace(expected: Snapshot, node: AccessibilityNodeInfo?): Boolean =
+        current.compareAndSet(expected, Snapshot(node))
+}
+
 private val AccessibilityNodeInfo?.notExpiredNode: AccessibilityNodeInfo?
     get() {
         if (this != null) {
@@ -36,17 +57,23 @@ private val AccessibilityNodeInfo?.notExpiredNode: AccessibilityNodeInfo?
         return this
     }
 
-class A11yContext(
+class A11yContext internal constructor(
     private val getRoot: () -> AccessibilityNodeInfo?,
     private val interruptable: Boolean = true,
+    private val canReadRoot: () -> Boolean = { true },
+    private val readRootOutcome: (() -> BoundedBlockingOutcome<AccessibilityNodeInfo>)? = null,
+    private val discardRoot: (AccessibilityNodeInfo) -> Unit = {},
 ) {
     private class RuleMatchInterrupted : CancellationException()
+    private class RuleRootUnavailable : RuntimeException(null, null, false, false)
 
     private var childCache =
         LruCache<Pair<AccessibilityNodeInfo, Int>, AccessibilityNodeInfo>(MAX_CACHE_SIZE)
     private var indexCache = LruCache<AccessibilityNodeInfo, Int>(MAX_CACHE_SIZE)
     private var parentCache = LruCache<AccessibilityNodeInfo, AccessibilityNodeInfo>(MAX_CACHE_SIZE)
-    val rootCache = atomic<AccessibilityNodeInfo?>(null)
+    internal val rootCache = RootNodeCache()
+    private var lastRootReadOutcome: BoundedBlockingOutcome<AccessibilityNodeInfo>? = null
+    private var rootAttemptBudgetExhausted = false
 
     private fun clearChildCache(
         node: AccessibilityNodeInfo,
@@ -61,8 +88,9 @@ class A11yContext(
     }
 
     fun clearNodeCache(eventNode: AccessibilityNodeInfo? = null) {
-        if (rootCache.value?.packageName != currentTopActivity.appId) {
-            rootCache.value = null
+        val cachedRoot = rootCache.snapshot
+        if (cachedRoot.node?.packageName != currentTopActivity.appId) {
+            rootCache.replace(cachedRoot, null)
         }
         if (eventNode != null) {
             clearChildCache(eventNode)
@@ -71,8 +99,8 @@ class A11yContext(
                     childCache[p to i] = eventNode
                 }
             }
-            if (rootCache.value == eventNode) {
-                rootCache.value = eventNode
+            if (cachedRoot.node == eventNode) {
+                rootCache.replace(cachedRoot, eventNode)
             } else {
                 if (META.debuggable) {
                     Log.d(
@@ -102,14 +130,14 @@ class A11yContext(
         }
     }
 
-    private var lastAppChangeTime = appChangeTime
-    fun clearOldAppNodeCache(): Boolean {
-        if (appChangeTime != lastAppChangeTime) {
-            lastAppChangeTime = appChangeTime
-            clearNodeCache()
-            return true
-        }
-        return false
+    private var cachedActivity: ActivityRule? = null
+    internal fun clearOldActivityNodeCache(activity: ActivityRule): Boolean {
+        if (cachedActivity === activity) return false
+        cachedActivity = activity
+        // A new window of the same package must not inherit the previous page's root.
+        rootCache.value = null
+        clearNodeCache()
+        return true
     }
 
     var currentRule: ResolvedRule? = null
@@ -134,7 +162,20 @@ class A11yContext(
 
     private fun getA11Root(): AccessibilityNodeInfo? {
         guardInterrupt()
-        return getRoot()
+        if (!canReadRoot()) {
+            if (currentRule != null) {
+                rootAttemptBudgetExhausted = true
+                throw RuleRootUnavailable()
+            }
+            return null
+        }
+        val outcome = readRootOutcome?.invoke() ?: BoundedBlockingOutcome.Completed(getRoot())
+        lastRootReadOutcome = outcome
+        val root = outcome.valueOrNull()
+        // An unknown root is not a selector miss, especially in excludeMatches.
+        // Stop this rule before another selector can overwrite the failed read.
+        if (root == null && currentRule != null) throw RuleRootUnavailable()
+        return root
     }
 
     private fun getA11Child(node: AccessibilityNodeInfo, index: Int): AccessibilityNodeInfo? {
@@ -178,12 +219,25 @@ class A11yContext(
         }
     }
 
-    private fun getCacheRoot(node: AccessibilityNodeInfo? = null): AccessibilityNodeInfo? {
-        if (rootCache.value.notExpiredNode == null) {
-            rootCache.value = getA11Root()
+    internal fun getMatchRoot(): AccessibilityNodeInfo? = getCacheRoot()
+
+    private fun getCacheRoot(): AccessibilityNodeInfo? {
+        val before = rootCache.snapshot
+        val cached = before.node.notExpiredNode
+        if (rootCache.snapshot !== before) {
+            lastRootReadOutcome = BoundedBlockingOutcome.Busy
+            if (currentRule != null) throw RuleRootUnavailable()
+            return null
         }
-        if (node == rootCache.value) return null
-        return rootCache.value
+        if (cached != null) return cached
+        val fetched = getA11Root() ?: return null
+        if (!rootCache.replace(before, fetched)) {
+            if (rootCache.value !== fetched) discardRoot(fetched)
+            lastRootReadOutcome = BoundedBlockingOutcome.Busy
+            if (currentRule != null) throw RuleRootUnavailable()
+            return null
+        }
+        return fetched
     }
 
     private fun getCacheParent(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -215,15 +269,17 @@ class A11yContext(
         return indexCache[node]
     }
 
-    private fun getCacheIndex(node: AccessibilityNodeInfo): Int {
+    private fun getCacheIndex(node: AccessibilityNodeInfo): Int? {
         indexCache[node]?.let { return it }
-        getCacheChildren(getCacheParent(node)).forEachIndexed { index, child ->
+        val parent = getCacheParent(node) ?: return null
+        repeat(parent.childCount.coerceAtMost(MAX_CHILD_SIZE)) { index ->
+            val child = getCacheChild(parent, index) ?: return@repeat
             if (child == node) {
                 indexCache[node] = index
                 return index
             }
         }
-        return 0
+        return null
     }
 
     /** Broken accessibility parent chains may contain cycles; see issue #28. */
@@ -242,7 +298,7 @@ class A11yContext(
         if (node == null) return emptySequence()
         return sequence {
             repeat(node.childCount.coerceAtMost(MAX_CHILD_SIZE)) { index ->
-                val child = getCacheChild(node, index) ?: return@sequence
+                val child = getCacheChild(node, index) ?: return@repeat
                 yield(child)
             }
         }
@@ -365,76 +421,45 @@ class A11yContext(
             relationExpression: RelationExpression,
         ): Sequence<TraversalCandidate<AccessibilityNodeInfo>> = sequence {
             val parentVal = getCacheParent(node) ?: return@sequence
-            // 如果 node 由 fastQuery 得到, 则第一次调用此方法可能得到 cache.index 是空
-            val index = getPureIndex(node)
-            if (index != null) {
-                var i = index - 1
-                var offset = 0
-                while (0 <= i && i < parentVal.childCount) {
-                    relationExpression.maxOffset?.let { maxOffset ->
-                        if (offset > maxOffset) return@sequence
-                    }
-                    if (relationExpression.checkOffset(offset)) {
-                        getCacheChild(parentVal, i)?.let { child ->
-                            yield(TraversalCandidate(child, offset))
-                        }
-                    }
-                    i--
-                    offset++
+            // Keep relation offsets aligned with physical child slots, including nulls.
+            val index = getCacheIndex(node) ?: return@sequence
+            var i = index - 1
+            var offset = 0
+            while (i >= 0) {
+                relationExpression.maxOffset?.let { maxOffset ->
+                    if (offset > maxOffset) return@sequence
                 }
-            } else {
-                val list = getCacheChildren(parentVal).takeWhile { it != node }.toMutableList()
-                list.reverse()
-                for ((offset, sibling) in list.withIndex()) {
-                    if (relationExpression.maxOffset?.let { offset > it } == true) break
-                    if (relationExpression.checkOffset(offset)) {
-                        yield(TraversalCandidate(sibling, offset))
+                if (relationExpression.checkOffset(offset)) {
+                    getCacheChild(parentVal, i)?.let { child ->
+                        yield(TraversalCandidate(child, offset))
                     }
                 }
+                i--
+                offset++
             }
         }
 
         override fun traverseFollowingSiblings(
             node: AccessibilityNodeInfo,
             relationExpression: RelationExpression,
-        ): Sequence<TraversalCandidate<AccessibilityNodeInfo>> {
-            val parentVal = getCacheParent(node)
-            return if (parentVal != null) {
-                val index = getPureIndex(node)
-                if (index != null) {
-                    sequence {
-                        var i = index + 1
-                        var offset = 0
-                        while (0 <= i && i < parentVal.childCount) {
-                            relationExpression.maxOffset?.let { maxOffset ->
-                                if (offset > maxOffset) return@sequence
-                            }
-                            if (relationExpression.checkOffset(offset)) {
-                                getCacheChild(parentVal, i)?.let { child ->
-                                    yield(TraversalCandidate(child, offset))
-                                }
-                            }
-                            i++
-                            offset++
-                        }
-                    }
-                } else {
-                    sequence {
-                        getCacheChildren(parentVal)
-                            .dropWhile { it != node }
-                            .drop(1)
-                            .forEachIndexed { offset, sibling ->
-                                if (relationExpression.maxOffset?.let { offset > it } == true) {
-                                    return@sequence
-                                }
-                                if (relationExpression.checkOffset(offset)) {
-                                    yield(TraversalCandidate(sibling, offset))
-                                }
-                            }
+        ): Sequence<TraversalCandidate<AccessibilityNodeInfo>> = sequence {
+            val parentVal = getCacheParent(node) ?: return@sequence
+            // Keep relation offsets aligned with physical child slots, including nulls.
+            val index = getCacheIndex(node) ?: return@sequence
+            val childCount = parentVal.childCount.coerceAtMost(MAX_CHILD_SIZE)
+            var i = index + 1
+            var offset = 0
+            while (i < childCount) {
+                relationExpression.maxOffset?.let { maxOffset ->
+                    if (offset > maxOffset) return@sequence
+                }
+                if (relationExpression.checkOffset(offset)) {
+                    getCacheChild(parentVal, i)?.let { child ->
+                        yield(TraversalCandidate(child, offset))
                     }
                 }
-            } else {
-                emptySequence()
+                i++
+                offset++
             }
         }
 
@@ -497,7 +522,7 @@ class A11yContext(
     ): AccessibilityNodeInfo? {
         if (selector.isMatchRoot) {
             return selector.match(
-                getCacheRoot() ?: return null,
+                getMatchRoot() ?: return null,
                 adapter,
                 options
             )
@@ -511,20 +536,30 @@ class A11yContext(
     fun queryRule(
         rule: ResolvedRule,
         node: AccessibilityNodeInfo,
-    ): AccessibilityNodeInfo? {
+    ): AccessibilityNodeInfo? = queryRuleWithRootOutcome(rule, node).node
+
+    internal fun queryRuleWithRootOutcome(
+        rule: ResolvedRule,
+        node: AccessibilityNodeInfo,
+    ): A11yContextQueryResult {
         currentRule = rule
+        lastRootReadOutcome = null
+        rootAttemptBudgetExhausted = false
         try {
             val queryNode = if (rule.matchRoot) {
-                getCacheRoot()
+                getMatchRoot()
             } else {
                 node
-            } ?: return null
-            return queryRuleConditions(
+            } ?: return A11yContextQueryResult(null, lastRootReadOutcome)
+            val target = queryRuleConditions(
                 matches = rule.matches,
                 anyMatches = rule.anyMatches,
                 excludeMatches = rule.excludeMatches,
                 excludeAllMatches = rule.excludeAllMatches,
             ) { selector -> querySelfOrSelector(queryNode, selector, rule.matchOptions) }
+            return A11yContextQueryResult(target, lastRootReadOutcome)
+        } catch (_: RuleRootUnavailable) {
+            return A11yContextQueryResult(null, lastRootReadOutcome, rootAttemptBudgetExhausted)
         } finally {
             currentRule = null
         }

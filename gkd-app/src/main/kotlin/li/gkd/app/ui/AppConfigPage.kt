@@ -63,6 +63,7 @@ import li.gkd.app.ui.component.rememberRuleControlEnvironment
 import li.gkd.app.ui.component.rememberRuleListFocus
 import li.gkd.app.ui.share.ListPlaceholder
 import li.gkd.app.ui.share.launchUi
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.ui.style.GkUi
 import li.gkd.app.util.RuleSortOption
 import li.gkd.app.util.TimeUtils.throttle
@@ -154,7 +155,7 @@ fun AppConfigPage(route: AppConfigRoute) {
             scope.launchUi {
                 vm.runBatchAction {
                     val action = when (enabled) {
-                        false -> UiStrings.action_close
+                        false -> UiStrings.action_disable
                         true -> UiStrings.action_enable
                         null -> UiStrings.setting_follow_default
                     }
@@ -419,7 +420,7 @@ fun AppConfigPage(route: AppConfigRoute) {
                     } else if (groupSize == 0) {
                         GkEmptyState(
                             text = if (loadError != null) {
-                                loadError.message ?: UiStrings.data_load_failed
+                                safeUiErrorMessage(loadError, UiStrings.data_load_failed)
                             } else if (showDisabledRules) {
                                 UiStrings.data_empty
                             } else {

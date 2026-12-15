@@ -12,7 +12,10 @@ import li.gkd.app.permission.PermissionStates
 import li.gkd.app.store.AppStore.blockMatchAppListFlow
 import li.gkd.app.store.AppStore
 import li.gkd.app.ui.share.BaseViewModel
+import li.gkd.app.ui.share.WhileUiSubscribed
 import li.gkd.app.ui.share.launchUi
+import li.gkd.app.ui.share.AppFilterState
+import li.gkd.app.ui.share.readyOrNull
 import li.gkd.app.ui.share.useAppFilter
 import li.gkd.app.util.AppSortOption
 import li.gkd.app.domain.rule.RuleSummary
@@ -28,6 +31,7 @@ data class AppListUiState(
     val showSearchBar: Boolean,
     val editWhiteListMode: Boolean,
     val showAllApps: Boolean,
+    val appFilterPending: Boolean,
     val ruleSummary: RuleSummary,
     val whiteListAppIds: Set<String>,
     val canQueryPackages: Boolean,
@@ -44,6 +48,7 @@ private data class AppListContentState(
     val appInfos: List<AppInfo>,
     val searchText: String,
     val showAllApps: Boolean,
+    val appFilterPending: Boolean,
     val ruleSummary: RuleSummary,
     val whiteListAppIds: Set<String>,
 )
@@ -64,6 +69,7 @@ private fun buildAppListUiState(
     showSearchBar = controls.showSearchBar,
     editWhiteListMode = controls.editWhiteListMode,
     showAllApps = content.showAllApps,
+    appFilterPending = content.appFilterPending,
     ruleSummary = content.ruleSummary,
     whiteListAppIds = content.whiteListAppIds,
     canQueryPackages = environment.canQueryPackages,
@@ -93,16 +99,17 @@ class AppListVm(mainVm: MainViewModel) : BaseViewModel() {
         )
     }
     private val contentState = combine(
-        appFilter.appListFlow,
+        appFilter.filterStateFlow,
         appFilter.searchStrFlow,
-        appFilter.showAllAppFlow,
         SubscriptionState.ruleSummaryFlow,
         blockMatchAppListFlow,
-    ) { appInfos, searchText, showAllApps, ruleSummary, whiteListAppIds ->
+    ) { filterState, searchText, ruleSummary, whiteListAppIds ->
+        val filterResult = filterState.readyOrNull()
         AppListContentState(
-            appInfos = appInfos,
+            appInfos = filterResult?.apps.orEmpty(),
             searchText = searchText,
-            showAllApps = showAllApps,
+            showAllApps = filterResult?.showAllApps ?: true,
+            appFilterPending = filterState is AppFilterState.Pending,
             ruleSummary = ruleSummary,
             whiteListAppIds = whiteListAppIds,
         )
@@ -128,9 +135,10 @@ class AppListVm(mainVm: MainViewModel) : BaseViewModel() {
                 editWhiteListMode = editWhiteListModeFlow.value,
             ),
             content = AppListContentState(
-                appInfos = appFilter.appListFlow.value,
+                appInfos = appFilter.filterStateFlow.value.readyOrNull()?.apps.orEmpty(),
                 searchText = appFilter.searchStrFlow.value,
-                showAllApps = appFilter.showAllAppFlow.value,
+                showAllApps = appFilter.filterStateFlow.value.readyOrNull()?.showAllApps ?: true,
+                appFilterPending = appFilter.filterStateFlow.value is AppFilterState.Pending,
                 ruleSummary = SubscriptionState.ruleSummaryFlow.value,
                 whiteListAppIds = blockMatchAppListFlow.value,
             ),
@@ -140,6 +148,7 @@ class AppListVm(mainVm: MainViewModel) : BaseViewModel() {
                 refreshing = AppInfoRepository.updating.value,
             ),
         ),
+        started = WhileUiSubscribed,
     )
 
     init {

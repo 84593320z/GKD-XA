@@ -267,14 +267,16 @@ sealed class ResetMatchType(val value: String) {
     }
 }
 
-sealed class RuleStatus(val name: String) {
-    data object StatusOk : RuleStatus("ok")
-    data object Status1 : RuleStatus(UiStrings.rule_status_maximum_actions)
-    data object Status2 : RuleStatus(UiStrings.rule_status_prerequisite)
-    data object Status3 : RuleStatus(UiStrings.rule_status_match_delay)
-    data object Status4 : RuleStatus(UiStrings.rule_status_match_timeout)
-    data object Status5 : RuleStatus(UiStrings.rule_status_cooldown)
-    data object Status6 : RuleStatus(UiStrings.rule_status_action_delay)
+sealed class RuleStatus(private val nameText: () -> String) {
+    data object StatusOk : RuleStatus({ "ok" })
+    data object Status1 : RuleStatus(UiStrings::rule_status_maximum_actions)
+    data object Status2 : RuleStatus(UiStrings::rule_status_prerequisite)
+    data object Status3 : RuleStatus(UiStrings::rule_status_match_delay)
+    data object Status4 : RuleStatus(UiStrings::rule_status_match_timeout)
+    data object Status5 : RuleStatus(UiStrings::rule_status_cooldown)
+    data object Status6 : RuleStatus(UiStrings::rule_status_action_delay)
+
+    val name: String get() = nameText()
 
     val ok: Boolean
         get() = this === StatusOk

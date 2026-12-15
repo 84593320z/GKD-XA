@@ -7,6 +7,7 @@ import li.gkd.app.ui.component.GkRotatingLoadingIcon
 import li.gkd.app.ui.component.GkTooltipIconButtonBox
 import li.gkd.app.ui.component.gkPageBottomSpace
 import li.gkd.app.MainViewModel
+import li.gkd.app.R
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -42,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
@@ -64,6 +66,7 @@ import li.gkd.app.store.AppStore.storeFlow
 import li.gkd.app.ui.WebViewRoute
 import li.gkd.app.ui.share.launchUi
 import li.gkd.app.ui.share.message
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.util.ShortUrlSet
 import li.gkd.app.util.ToastUtils.toast
 import li.gkd.app.util.UpdateTimeOption
@@ -114,7 +117,8 @@ private fun subsManageStatePage(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = error?.message ?: if (error == null) UiStrings.loading_progress else UiStrings.data_load_failed,
+                text = error?.let { safeUiErrorMessage(it, UiStrings.subscription_load_failed) }
+                    ?: UiStrings.loading_progress,
                 color = if (error == null) {
                     LocalContentColor.current
                 } else {
@@ -234,7 +238,7 @@ private fun useLoadedSubsManagePage(
                     if (isSelectedMode) {
                         PerfIconButton(
                             imageVector = PerfIcon.Close,
-                            contentDescription = "取消选择",
+                            contentDescription = stringResource(R.string.selection_cancel),
                             onClick = { selectionState.clear() },
                         )
                     }
@@ -248,7 +252,7 @@ private fun useLoadedSubsManagePage(
                                 if (LOCAL_SUBS_ID in selectedIds) UiStrings.subscriptions_local_excluded_suffix else ""
                             PerfIconButton(
                                 imageVector = PerfIcon.Delete,
-                                contentDescription = "删除选中订阅",
+                                contentDescription = stringResource(R.string.home_more_delete_selected_subscriptions),
                                 onClick = {
                                     scope.launchUi {
                                         vm.runBatchAction {
@@ -270,10 +274,13 @@ private fun useLoadedSubsManagePage(
                             )
                         }
                     } else {
-                        GkTooltipIconButtonBox(
-                            contentDescription = if (refreshing) "正在刷新订阅" else "刷新订阅",
-                        ) {
-                            val refreshDesc = if (refreshing) "正在刷新订阅" else "刷新订阅"
+                        val refreshLabel = stringResource(R.string.home_more_refresh_subscriptions)
+                        val refreshDesc = if (refreshing) {
+                            stringResource(R.string.home_more_refreshing_subscriptions)
+                        } else {
+                            refreshLabel
+                        }
+                        GkTooltipIconButtonBox(contentDescription = refreshDesc) {
                             top.yukonga.miuix.kmp.basic.IconButton(
                                 minWidth = 48.dp,
                                 minHeight = 48.dp,
@@ -281,7 +288,7 @@ private fun useLoadedSubsManagePage(
                                 modifier = Modifier.semantics(mergeDescendants = true) {
                                     role = Role.Button
                                     if (refreshing) disabled()
-                                    onClick(label = "刷新订阅", action = null)
+                                    onClick(label = refreshLabel, action = null)
                                 },
                                 onClick = throttle {
                                     if (refreshing) {
@@ -301,7 +308,9 @@ private fun useLoadedSubsManagePage(
                         PerfIconButton(
                             imageVector = if (store.enableMatch) PerfIcon.ToggleOn else PerfIcon.ToggleOff,
                             tint = if (!store.enableMatch) MiuixTheme.colorScheme.primary else LocalContentColor.current,
-                            contentDescription = UiStrings.rule_matching_label + if (store.enableMatch) UiStrings.enabled else UiStrings.disabled,
+                            contentDescription = stringResource(
+                                if (store.enableMatch) R.string.home_more_matching_enabled else R.string.home_more_matching_disabled,
+                            ),
                             onClickLabel = UiStrings.switch_toggle,
                             onClick = throttle(vm::toggleMatching),
                         )
@@ -416,6 +425,25 @@ private fun useLoadedSubsManagePage(
                 )
                 .fillMaxSize(),
         ) {
+            state.localCreationError?.let { error ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (error is SecurityException) R.string.subscription_local_creation_denied
+                            else R.string.subscription_local_creation_failed,
+                        ),
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        color = MiuixTheme.colorScheme.error,
+                        style = MiuixTheme.textStyles.body2,
+                    )
+                    GkActionButton(onClick = throttle(vm::retryLocalSubscription), enabled = !refreshing) {
+                        Text(stringResource(R.string.action_retry))
+                    }
+                }
+            }
             AnimatedVisibility(
                 visible = !store.enableMatch,
                 enter = expandVertically(expandFrom = Alignment.Top),

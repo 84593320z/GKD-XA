@@ -54,6 +54,7 @@ fun GkSnapshotActionsSheet(
     onShare: () -> Unit,
     onSaveToDownloads: () -> Unit,
     onUpload: () -> Unit,
+    onReupload: () -> Unit,
     onSaveToAlbum: () -> Unit,
     onReplace: () -> Unit,
     onDelete: () -> Unit,
@@ -90,6 +91,13 @@ fun GkSnapshotActionsSheet(
                         if (assetId == null) perform(onUpload) else copyText(IMPORT_SHORT_URL + assetId)
                     },
                 )
+                if (snapshot.githubAssetId != null) {
+                    SnapshotActionRow(
+                        icon = GkIcons.Autorenew,
+                        title = UiStrings.snapshot_reupload,
+                        onClick = { perform(onReupload) },
+                    )
+                }
                 SnapshotActionRow(
                     icon = GkIcons.CenterFocusWeak,
                     title = UiStrings.snapshot_view_nodes,
@@ -178,7 +186,7 @@ private fun SnapshotActionsHeader(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 GkFixedTimeText(
-                    text = snapshot.id.format("yyyy-MM-dd HH:mm:ss"),
+                    text = (snapshot.capturedAt ?: snapshot.id).format("yyyy-MM-dd HH:mm:ss"),
                     style = MiuixTheme.textStyles.footnote2,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 )

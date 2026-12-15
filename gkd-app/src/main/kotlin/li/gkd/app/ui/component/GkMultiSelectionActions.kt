@@ -84,6 +84,6 @@ fun GkRuleBatchMenuItems(
     onUpdate: (RuleSetting) -> Unit,
 ) {
     GkBatchActionMenuItem(UiStrings.action_turn_on, onDismiss, { onUpdate(RuleSetting.Enabled) }, enabled)
-    GkBatchActionMenuItem(UiStrings.action_close, onDismiss, { onUpdate(RuleSetting.Disabled) }, enabled)
+    GkBatchActionMenuItem(UiStrings.action_turn_off, onDismiss, { onUpdate(RuleSetting.Disabled) }, enabled)
     GkBatchActionMenuItem(UiStrings.settings_reset_default, onDismiss, { onUpdate(RuleSetting.FollowDefault) }, enabled)
 }

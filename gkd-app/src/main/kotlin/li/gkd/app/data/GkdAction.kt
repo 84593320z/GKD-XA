@@ -7,9 +7,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 import li.gkd.app.a11y.A11yRuntime
+import li.gkd.app.a11y.currentActionAdmission
+import li.gkd.app.a11y.dispatchGestureAndAwait
 import li.gkd.app.priv.privilegeContextFlow
 import li.gkd.app.priv.toHidden
-import li.gkd.app.a11y.dispatchGestureAndAwait
 import li.gkd.app.service.TrackService
 import li.gkd.app.util.ScreenUtils
 import kotlin.time.Duration.Companion.milliseconds
@@ -39,6 +40,47 @@ internal fun resolvePositionOrFallback(
     fallback: Pair<Float, Float>,
 ): Pair<Float, Float>? = (if (isExplicit) calculated else fallback)?.takeIf(::isFinitePosition)
 
+/** A successful IPC must never also be replayed as an accessibility gesture. */
+internal suspend fun performPositionAction(
+    action: String,
+    position: Pair<Float, Float>,
+    privileged: () -> Boolean,
+    gesture: suspend () -> Boolean,
+): ActionResult {
+    val admission = currentActionAdmission()
+    if (admission.submitBlocking(privileged)) {
+        return ActionResult(action, true, shell = true, position = position)
+    }
+    // A failed IPC can outlive the page. Check before preparing a fallback and again at dispatch.
+    admission.checkCurrent()
+    return ActionResult(action, gesture(), position = position)
+}
+
+private suspend fun dispatchStroke(path: Path, duration: Long): Boolean = dispatchGestureAndAwait(
+    GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, duration)).build()
+)
+
+private suspend fun performTap(
+    action: String,
+    node: AccessibilityNodeInfo,
+    position: RawSubscription.Position?,
+    duration: Long,
+): ActionResult {
+    val rect = node.toHidden.boundsInScreen
+    val point = resolvePositionOrFallback(
+        isExplicit = position != null,
+        calculated = position?.calc(rect),
+        fallback = ((rect.right + rect.left) / 2f) to ((rect.bottom + rect.top) / 2f),
+    ) ?: return ActionResult(action, false)
+    val (x, y) = point
+    if (!ScreenUtils.inScreen(x, y)) return ActionResult(action, false, position = point)
+    TrackService.addXyPosition(x, y)
+    val privilege = privilegeContextFlow.value
+    return performPositionAction(action, point, { privilege?.tap(x, y, duration) == true }) {
+        dispatchStroke(Path().apply { moveTo(x, y) }, duration)
+    }
+}
+
 sealed class ActionPerformer(val action: String) {
     abstract suspend fun perform(
         node: AccessibilityNodeInfo,
@@ -51,10 +93,8 @@ sealed class ActionPerformer(val action: String) {
             locationProps: RawSubscription.LocationProps,
         ): ActionResult {
             TrackService.addA11yNodePosition(node)
-            return ActionResult(
-                action = action,
-                result = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            )
+            val result = currentActionAdmission().submit { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+            return ActionResult(action, result)
         }
     }
 
@@ -63,45 +103,8 @@ sealed class ActionPerformer(val action: String) {
             node: AccessibilityNodeInfo,
             locationProps: RawSubscription.LocationProps,
         ): ActionResult {
-            val rect = node.toHidden.boundsInScreen
-            val position = locationProps.position
-            val p = resolvePositionOrFallback(
-                isExplicit = position != null,
-                calculated = position?.calc(rect),
-                fallback = ((rect.right + rect.left) / 2f) to ((rect.bottom + rect.top) / 2f),
-            ) ?: return ActionResult(action = action, result = false)
-            val x = p.first
-            val y = p.second
-            if (!ScreenUtils.inScreen(x, y)) {
-                return ActionResult(
-                    action = action,
-                    result = false,
-                    position = x to y,
-                )
-            }
-            TrackService.addXyPosition(x, y)
-            // 特权点击也要带 tapTimeout 时长（对齐上游 c8118d0）：duration=0 时
-            // CompatInputManager 走 shell 瞬时 tap，部分应用不认；带时长后走同点 swipe。
-            val tapDurationMillis = ViewConfiguration.getTapTimeout().toLong()
-            return ActionResult(
-                action = action,
-                result = if (
-                    privilegeContextFlow.value?.tap(x, y, tapDurationMillis) == true
-                ) {
-                    true
-                } else {
-                    val gestureDescription = GestureDescription.Builder()
-                    val path = Path()
-                    path.moveTo(x, y)
-                    gestureDescription.addStroke(
-                        GestureDescription.StrokeDescription(
-                            path, 0, tapDurationMillis
-                        )
-                    )
-                    dispatchGestureAndAwait(gestureDescription.build())
-                },
-                position = x to y
-            )
+            // Some apps ignore an instantaneous shell tap. Use the same duration for both paths.
+            return performTap(action, node, locationProps.position, ViewConfiguration.getTapTimeout().toLong())
         }
     }
 
@@ -112,9 +115,7 @@ sealed class ActionPerformer(val action: String) {
         ): ActionResult {
             if (node.isClickable) {
                 val result = ClickNode.perform(node, locationProps)
-                if (result.result) {
-                    return result
-                }
+                if (result.result) return result
             }
             return ClickCenter.perform(node, locationProps)
         }
@@ -126,61 +127,19 @@ sealed class ActionPerformer(val action: String) {
             locationProps: RawSubscription.LocationProps,
         ): ActionResult {
             TrackService.addA11yNodePosition(node)
-            return ActionResult(
-                action = action,
-                result = node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK).apply {
-                    if (this) {
-                        delay(LongClickCenter.LONG_DURATION.milliseconds)
-                    }
-                }
-            )
+            val result = currentActionAdmission().submit { node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) }
+            if (result) delay(LongClickCenter.LONG_DURATION.milliseconds)
+            return ActionResult(action, result)
         }
     }
 
     data object LongClickCenter : ActionPerformer("longClickCenter") {
+        // Some devices report a 300 ms long-press timeout that results in an ordinary click.
         const val LONG_DURATION = 500L
         override suspend fun perform(
             node: AccessibilityNodeInfo,
             locationProps: RawSubscription.LocationProps,
-        ): ActionResult {
-            val rect = node.toHidden.boundsInScreen
-            val position = locationProps.position
-            val p = resolvePositionOrFallback(
-                isExplicit = position != null,
-                calculated = position?.calc(rect),
-                fallback = ((rect.right + rect.left) / 2f) to ((rect.bottom + rect.top) / 2f),
-            ) ?: return ActionResult(action = action, result = false)
-            val x = p.first
-            val y = p.second
-            // 某些系统的 ViewConfiguration.getLongPressTimeout() 返回 300 , 这将导致触发普通的 click 事件
-            if (!ScreenUtils.inScreen(x, y)) {
-                return ActionResult(
-                    action = action,
-                    result = false,
-                    position = x to y,
-                )
-            }
-            TrackService.addXyPosition(x, y)
-            return ActionResult(
-                action = action,
-                result = if (
-                    privilegeContextFlow.value?.tap(x, y, LONG_DURATION) == true
-                ) {
-                    true
-                } else {
-                    val gestureDescription = GestureDescription.Builder()
-                    val path = Path()
-                    path.moveTo(x, y)
-                    gestureDescription.addStroke(
-                        GestureDescription.StrokeDescription(
-                            path, 0, LONG_DURATION
-                        )
-                    )
-                    dispatchGestureAndAwait(gestureDescription.build())
-                },
-                position = x to y
-            )
-        }
+        ): ActionResult = performTap(action, node, locationProps.position, LONG_DURATION)
     }
 
     data object LongClick : ActionPerformer("longClick") {
@@ -190,9 +149,7 @@ sealed class ActionPerformer(val action: String) {
         ): ActionResult {
             if (node.isLongClickable) {
                 val result = LongClickNode.perform(node, locationProps)
-                if (result.result) {
-                    return result
-                }
+                if (result.result) return result
             }
             return LongClickCenter.perform(node, locationProps)
         }
@@ -202,24 +159,14 @@ sealed class ActionPerformer(val action: String) {
         override suspend fun perform(
             node: AccessibilityNodeInfo,
             locationProps: RawSubscription.LocationProps,
-        ): ActionResult {
-            return ActionResult(
-                action = action,
-                result = A11yRuntime.performActionBack()
-            )
-        }
+        ): ActionResult = ActionResult(action, A11yRuntime.performActionBack())
     }
 
     data object None : ActionPerformer("none") {
         override suspend fun perform(
             node: AccessibilityNodeInfo,
             locationProps: RawSubscription.LocationProps,
-        ): ActionResult {
-            return ActionResult(
-                action = action,
-                result = true
-            )
-        }
+        ): ActionResult = ActionResult(action, true)
     }
 
     data object Swipe : ActionPerformer("swipe") {
@@ -227,64 +174,26 @@ sealed class ActionPerformer(val action: String) {
             node: AccessibilityNodeInfo,
             locationProps: RawSubscription.LocationProps,
         ): ActionResult {
+            val swipeArg = locationProps.swipeArg?.takeIf { it.isValid } ?: return ActionResult(action, false)
             val rect = node.toHidden.boundsInScreen
-            val swipeArg = locationProps.swipeArg ?: return ActionResult(
-                action = action,
-                result = false,
-            )
-            if (!swipeArg.isValid) return ActionResult(action = action, result = false)
-            val startP = swipeArg.start.calc(rect)?.takeIf(::isFinitePosition)
-            val endP = swipeArg.end?.let { end ->
-                end.calc(rect) ?: return ActionResult(action = action, result = false)
-            } ?: startP
-            if (startP == null || endP == null) {
-                return ActionResult(
-                    action = action,
-                    result = false,
-                )
-            }
-            val startX = startP.first
-            val startY = startP.second
-            val endX = endP.first
-            val endY = endP.second
+            val start = swipeArg.start.calc(rect)?.takeIf(::isFinitePosition) ?: return ActionResult(action, false)
+            val end = swipeArg.end?.let { it.calc(rect)?.takeIf(::isFinitePosition) ?: return ActionResult(action, false) }
+                ?: start
+            val (startX, startY) = start
+            val (endX, endY) = end
             if (!(ScreenUtils.inScreen(startX, startY) && ScreenUtils.inScreen(endX, endY))) {
-                return ActionResult(
-                    action = action,
-                    result = false,
-                    position = endX to endY,
-                )
+                return ActionResult(action, false, position = end)
             }
             TrackService.addSwipePosition(startX, startY, endX, endY, swipeArg.duration)
-            return if (
-                privilegeContextFlow.value?.swipe(
-                    startX,
-                    startY,
-                    endX,
-                    endY,
-                    swipeArg.duration,
-                ) == true
-            ) {
-                ActionResult(
-                    action = action,
-                    result = true,
-                    shell = true,
-                    position = endX to endY,
-                )
-            } else {
-                val gestureDescription = GestureDescription.Builder()
-                val path = Path()
-                path.moveTo(startX, startY)
-                path.lineTo(endX, endY)
-                gestureDescription.addStroke(
-                    GestureDescription.StrokeDescription(
-                        path, 0, swipeArg.duration
-                    )
-                )
-                ActionResult(
-                    action = action,
-                    result = dispatchGestureAndAwait(gestureDescription.build()),
-                    position = endX to endY,
-                )
+            val privilege = privilegeContextFlow.value
+            return performPositionAction(action, end, {
+                privilege?.swipe(startX, startY, endX, endY, swipeArg.duration) == true
+            }) {
+                val path = Path().apply {
+                    moveTo(startX, startY)
+                    lineTo(endX, endY)
+                }
+                dispatchStroke(path, swipeArg.duration)
             }
         }
     }

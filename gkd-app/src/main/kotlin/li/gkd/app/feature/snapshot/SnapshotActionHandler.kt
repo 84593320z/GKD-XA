@@ -10,36 +10,62 @@ import li.gkd.app.permission.PermissionStates
 import li.gkd.app.text.UiStrings
 import li.gkd.app.ui.share.launchUi
 import li.gkd.app.util.LogUtils
-import li.gkd.app.util.FolderUtils
 import li.gkd.app.util.SystemDownloads
 import li.gkd.app.util.ToastUtils.toast
 import li.gkd.app.util.UriUtils
 import li.gkd.db.Snapshot
+import java.io.File
 
 class SnapshotActionHandler(
     private val mainVm: MainViewModel,
     private val vm: SnapshotVm,
-    private val activity: MainActivity,
     private val onReplaced: (Long) -> Unit = {},
     private val onBeforeDelete: () -> Unit = {},
     private val onDeleteFailed: () -> Unit = {},
 ) {
     fun share(snapshot: Snapshot) {
         vm.scope.launchUi {
-            activity.shareFile(vm.buildShareArchive(snapshot), UiStrings.snapshot_share)
+            val archive = vm.buildShareArchive(snapshot)
+            try {
+                MainActivity.awaitCurrentResumed().shareFile(archive, UiStrings.snapshot_share)
+            } catch (e: CancellationException) {
+                reportArchiveNotSaved(archive)
+                throw e
+            }
         }
     }
 
     fun saveToDownloads(snapshot: Snapshot) {
         vm.scope.launchUi {
             toast(UiStrings.saving_progress)
-            FolderUtils.withTemporaryZip(
-                create = { vm.buildShareArchive(snapshot) },
-                delete = SnapshotRepository::deleteArchive,
-            ) { archive ->
-                activity.saveFileToDownloads(archive)
+            val archive = vm.buildShareArchive(snapshot)
+            val saved = try {
+                consumeSnapshotArchiveWhenResumed(
+                    archive = archive,
+                    awaitResumed = { MainActivity.awaitCurrentResumed() },
+                    consume = { activity, file ->
+                        try {
+                            activity.saveFileToDownloads(file)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            LogUtils.d(e)
+                            false
+                        }
+                    },
+                    delete = SnapshotRepository::deleteArchive,
+                )
+            } catch (e: CancellationException) {
+                reportArchiveNotSaved(archive)
+                throw e
             }
+            if (!saved) reportArchiveNotSaved(archive)
         }
+    }
+
+    private fun reportArchiveNotSaved(archive: File) {
+        LogUtils.d("快照导出未完成，压缩包已保留", archive.absolutePath)
+        toast(UiStrings.snapshot_export_not_saved, forced = true)
     }
 
     suspend fun saveSelectedToDownloads(snapshots: List<Snapshot>): Int? {
@@ -48,13 +74,26 @@ class SnapshotActionHandler(
         var savedCount = 0
         snapshots.forEach { snapshot ->
             try {
-                val saved = FolderUtils.withTemporaryZip(
-                    create = { vm.buildShareArchive(snapshot) },
+                val archive = vm.buildShareArchive(snapshot)
+                val saved = consumeSnapshotArchiveOnSuccess(
+                    archive = archive,
+                    consume = { file ->
+                        try {
+                            SystemDownloads.save(file) != null
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            LogUtils.d(e)
+                            false
+                        }
+                    },
                     delete = SnapshotRepository::deleteArchive,
-                ) { archive ->
-                    SystemDownloads.save(archive) != null
+                )
+                if (saved) {
+                    savedCount++
+                } else {
+                    LogUtils.d("快照导出未完成，压缩包已保留", archive.absolutePath)
                 }
-                if (saved) savedCount++
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -64,14 +103,15 @@ class SnapshotActionHandler(
         return savedCount
     }
 
-    fun upload(snapshot: Snapshot) {
+    fun upload(snapshot: Snapshot, replaceExisting: Boolean = false) {
+        val title = if (replaceExisting) UiStrings.snapshot_reupload else UiStrings.snapshot_generate_link
         vm.scope.launchUi {
             if (!mainVm.dialogRequests.confirm(
-                    title = UiStrings.snapshot_generate_link,
+                    title = title,
                     text = UiStrings.snapshot_upload_privacy_warning,
-                    confirmText = UiStrings.snapshot_generate_link,
+                    confirmText = title,
                 )) return@launchUi
-            val uploadItem = createSnapshotUploadItem(snapshot, snapshot.appId, vm)
+            val uploadItem = createSnapshotUploadItem(snapshot, snapshot.appId, vm, replaceExisting)
             if (!mainVm.githubUpload.startTask(uploadItem)) toast(UiStrings.upload_busy)
         }
     }
@@ -82,8 +122,7 @@ class SnapshotActionHandler(
             if (!mainVm.permissionRequests.ensurePermissions(
                     PermissionStates.writeExternalStorage,
                 )) return@launchUi
-            vm.saveScreenshotToAlbum(snapshot)
-            toast(UiStrings.save_success)
+            toast(if (vm.saveScreenshotToAlbum(snapshot)) UiStrings.save_success else UiStrings.save_failed)
         }
     }
 

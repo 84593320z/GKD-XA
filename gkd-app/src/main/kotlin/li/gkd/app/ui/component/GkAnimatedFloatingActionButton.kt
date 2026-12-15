@@ -29,6 +29,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import li.gkd.app.store.AppStore.storeFlow
 import li.gkd.app.ui.component.effect.isRuntimeShaderSupported
+import li.gkd.app.ui.component.effect.rememberMiuixBlurEnabled
 import li.gkd.app.ui.liquid.lens
 import li.gkd.app.ui.liquid.vibrancy
 import li.gkd.app.ui.share.LocalDarkTheme
@@ -106,7 +107,7 @@ private fun LiquidGlassFab(
     val shaderOk = isRuntimeShaderSupported()
     val liquidEnabled = if (backdrop != null && shaderOk) {
         val store by storeFlow.collectAsStateWithLifecycle()
-        store.enableLiquidGlass && store.enableMiuixBlur
+        store.enableLiquidGlass && rememberMiuixBlurEnabled(true, store.miuixBlurPreference)
     } else {
         false
     }

@@ -1,4 +1,10 @@
+src/androidMain/kotlin/priv/kit/ui/PrivilegeAdbPairingService.kt
+src/androidMain/kotlin/priv/kit/ui/PrivilegePairingDeadline.kt
 src/androidMain/kotlin/priv/kit/ui/PrivilegeScaffold.kt
+src/androidMain/kotlin/priv/kit/ui/adb/pairing/PrivilegeAdbPairingNotificationEvent.kt
+src/androidMain/kotlin/priv/kit/ui/adb/pairing/PrivilegeAdbPairingNotificationFactory.kt
+src/androidMain/kotlin/priv/kit/ui/adb/pairing/PrivilegeUiAdbPairingActions.kt
+src/androidMain/kotlin/priv/kit/ui/adb/pairing/PrivilegeUiPairingSession.kt
 src/commonMain/kotlin/priv/kit/ui/PrivilegePreviewScaffold.kt
 src/commonMain/kotlin/priv/kit/ui/PrivilegeScaffoldContent.kt
 src/commonMain/kotlin/priv/kit/ui/PrivilegeScreen.kt
@@ -15,8 +21,9 @@ src/commonMain/kotlin/priv/kit/ui/component/PrivilegeScaffoldRuntimePanels.kt
 src/commonMain/kotlin/priv/kit/ui/component/PrivilegeStaticTcpPanel.kt
 src/commonMain/kotlin/priv/kit/ui/component/PrivilegeSystemPromptOverlay.kt
 src/commonMain/kotlin/priv/kit/ui/component/PrivilegeTutorialButton.kt
+src/commonMain/kotlin/priv/kit/ui/component/PrivilegeUiIcons.kt
 src/commonMain/kotlin/priv/kit/ui/component/PrivilegeUiStartAction.kt
 src/commonMain/kotlin/priv/kit/ui/component/PrivilegeWirelessAdbPanel.kt
+src/test/kotlin/priv/kit/ui/PrivilegePairingDeadlineTest.kt
 src/test/kotlin/priv/kit/ui/PrivilegeUiAdbPanelStateTest.kt
 src/test/kotlin/priv/kit/ui/PrivilegeUiStartActionTest.kt
-src/commonMain/kotlin/priv/kit/ui/component/PrivilegeUiIcons.kt

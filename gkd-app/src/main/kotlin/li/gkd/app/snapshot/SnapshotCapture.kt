@@ -41,6 +41,10 @@ import kotlin.time.Duration.Companion.milliseconds
 
 object SnapshotCapture {
     private val captureMutex = Mutex()
+    private val automaticCaptureLimiter = AutomaticSnapshotLimiter()
+
+    fun tryAcquireAutomaticCapture(): Boolean =
+        !isCapturing && automaticCaptureLimiter.tryAcquire()
     val isCapturing: Boolean
         get() = captureMutex.isLocked
 
@@ -239,6 +243,7 @@ object SnapshotCapture {
         // 保留状态栏不裁剪（对齐 plus 6417d3d）：后续要在截图上按节点坐标圈选组件时，
         // 裁过的截图会与节点坐标系错位，需要整屏原图。
         keepStatusBar: Boolean = false,
+        automatic: Boolean = false,
     ): ComplexSnapshot {
         val service = A11yRuntime.service ?: throw RpcError(UiStrings.service_unavailable_authorize)
         if (!captureMutex.tryLock()) {
@@ -247,7 +252,8 @@ object SnapshotCapture {
         try {
             val rootNode = A11yRuntime.getRoot(service)
                 ?: throw RpcError(UiStrings.snapshot_app_a11y_missing)
-            val snapshotId = System.currentTimeMillis()
+            val capturedAt = System.currentTimeMillis()
+            val snapshotId = SnapshotRepository.nextSnapshotId(capturedAt)
             val appId = rootNode.packageName.toString()
             val screenHeight = ScreenUtils.getScreenHeight()
             val screenWidth = ScreenUtils.getScreenWidth()
@@ -268,6 +274,7 @@ object SnapshotCapture {
                         screenWidth = screenWidth,
                         isLandscape = isLandscape,
                         nodes = nodes.await(),
+                        capturedAt = capturedAt,
                     ) to result
                 } catch (e: Throwable) {
                     result.bitmap.recycle()
@@ -280,6 +287,18 @@ object SnapshotCapture {
             } finally {
                 screenResult.bitmap.recycle()
             }
+            if (automatic) {
+                try {
+                    SnapshotRepository.pruneUnuploadedSnapshots(
+                        maxCount = AutomaticSnapshotPolicy.MAX_SNAPSHOT_COUNT,
+                        maxBytes = AutomaticSnapshotPolicy.MAX_STORAGE_BYTES,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LogUtils.d("自动快照保留清理失败", e)
+                }
+            }
             val savedToDownloads = if (
                 storeFlow.value.autoSaveSnapshotToDownloads && SystemDownloads.canSave()
             ) {
@@ -290,6 +309,7 @@ object SnapshotCapture {
                                 snapshot.id,
                                 snapshot.appId,
                                 snapshot.activityId,
+                                snapshot.capturedAt,
                             )
                         },
                         delete = SnapshotRepository::deleteArchive,

@@ -3,7 +3,9 @@ package li.gkd.app.ui
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -46,12 +48,14 @@ import li.gkd.app.ui.icon.GkSearchCloseIconButton
 import li.gkd.app.ui.icon.LockOpenRight
 import li.gkd.app.ui.share.ListPlaceholder
 import li.gkd.app.ui.share.launchUiAction
+import li.gkd.app.ui.share.readyOrNull
 import li.gkd.app.ui.style.GkUi
 import li.gkd.app.ui.style.scaffoldPadding
 import li.gkd.app.util.AppGroupOption
 import li.gkd.app.util.AppSortOption
 import li.gkd.app.util.TimeUtils.throttle
 import li.gkd.app.util.findOption
+import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.nav.core.NavKey
 
@@ -64,8 +68,10 @@ fun BlockA11yAppListPage() {
     val context = LocalActivity.current as MainActivity
     val vm = viewModel { BlockA11yAppListVm(mainVm) }
     val store by storeFlow.collectAsStateWithLifecycle()
-    val appInfos by vm.appInfosFlow.collectAsStateWithLifecycle()
-    val showAllApps by vm.appFilter.showAllAppFlow.collectAsStateWithLifecycle()
+    val filterState by vm.filterStateFlow.collectAsStateWithLifecycle()
+    val filterResult = filterState.readyOrNull()
+    val appInfos = filterResult?.apps.orEmpty()
+    val showAllApps = filterResult?.showAllApps ?: true
     val searchStr by vm.searchStrFlow.collectAsStateWithLifecycle()
     val showSearchBar by vm.showSearchBarFlow.collectAsStateWithLifecycle()
     val editable by vm.editableFlow.collectAsStateWithLifecycle()
@@ -229,6 +235,13 @@ fun BlockA11yAppListPage() {
                 placeholderText = UiStrings.app_ids_input_hint,
                 indicatorSize = vm.indicatorSizeFlow.collectAsStateWithLifecycle().value,
             )
+        } else if (filterResult == null) {
+            Box(
+                modifier = Modifier.fillMaxSize().scaffoldPadding(contentPadding),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator()
+            }
         } else {
             val blockA11yAppList by blockA11yAppListFlow.collectAsStateWithLifecycle()
             LazyColumn(

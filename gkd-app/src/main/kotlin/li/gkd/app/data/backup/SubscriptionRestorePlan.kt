@@ -5,6 +5,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import li.gkd.app.data.RawSubscription
+import li.gkd.app.data.subscription.SubscriptionUrlPolicy
 import li.gkd.app.text.UiStrings
 import li.gkd.app.util.json
 import li.gkd.db.LOCAL_SUBS_ID
@@ -14,6 +15,7 @@ import li.gkd.db.SubscriptionConfigSnapshot
 internal data class SubscriptionRestorePlan(
     val database: SubscriptionConfigSnapshot,
     val subscriptions: List<RawSubscription>,
+    val pendingRefreshItems: List<SubsItem>,
     val conflictingIds: Set<Long>,
     val skippedOrphanConfigs: Int,
 )
@@ -31,11 +33,14 @@ internal fun planSubscriptionRestore(
     readLocalPlaceholder: () -> String? = { null },
     localPlaceholderName: String = UiStrings.subscription_local,
 ): SubscriptionRestorePlan {
-    val bodyIds = subscriptions.mapTo(mutableSetOf()) { it.id }
-    val itemIds = database.subsItems.mapTo(mutableSetOf()) { it.id }
-    require(bodyIds.size == subscriptions.size && itemIds.size == database.subsItems.size) {
+    val items = database.subsItems.associateBy { it.id }
+    val itemIds = items.keys
+    require(subscriptions.mapTo(mutableSetOf()) { it.id }.size == subscriptions.size && itemIds.size == database.subsItems.size) {
         UiStrings.backup_duplicate_subscription_id
     }
+    // Older archives included a synthetic body. It needs the same recovery as an absent file.
+    val bodies = subscriptions.filterNot { it.isRecoveryPlaceholderFor(items[it.id]) }
+    val bodyIds = bodies.mapTo(mutableSetOf()) { it.id }
     val existingIds = existing.subsItems.mapTo(mutableSetOf()) { it.id }
     val overriddenIds = buildSet {
         existing.appConfigs.forEach { add(it.subsId) }
@@ -54,17 +59,25 @@ internal fun planSubscriptionRestore(
         !(it == LOCAL_SUBS_ID && canReplaceLocal) &&
             (it in existingIds || it in overriddenIds || hasExistingBody(it))
     }
-    val importedIds = bodyIds.intersect(itemIds) - conflictingIds
+    // Only an archived remote row with a usable configured URL can recover a missing body.
+    val pendingRefresh = database.subsItems.mapNotNull { item ->
+        if (item.id < 0 || item.id in bodyIds || item.id in conflictingIds) return@mapNotNull null
+        val configuredUrl = item.updateUrl ?: return@mapNotNull null
+        val url = SubscriptionUrlPolicy.resolveUpdateUrl(configuredUrl, null) ?: return@mapNotNull null
+        item.copy(enable = false, updateUrl = url)
+    }.associateBy { it.id }
+    val importedIds = (bodyIds.intersect(itemIds) - conflictingIds) + pendingRefresh.keys
     val availableIds = existingIds + importedIds
     return SubscriptionRestorePlan(
         database = SubscriptionConfigSnapshot(
-            subsItems = database.subsItems.filter { it.id in importedIds },
+            subsItems = database.subsItems.filter { it.id in importedIds }.map { pendingRefresh[it.id] ?: it },
             appConfigs = database.appConfigs.filter { it.subsId in importedIds },
             categoryConfigs = database.categoryConfigs.filter { it.subsId in importedIds },
             appGroupConfigs = database.appGroupConfigs.filter { it.subsId in importedIds },
             globalGroupConfigs = database.globalGroupConfigs.filter { it.subsId in importedIds },
         ),
-        subscriptions = subscriptions.filter { it.id in importedIds },
+        subscriptions = bodies.filter { it.id in importedIds } + pendingRefresh.values.map { it.recoveryPlaceholder() },
+        pendingRefreshItems = pendingRefresh.values.toList(),
         conflictingIds = conflictingIds,
         skippedOrphanConfigs = database.appConfigs.count { it.subsId !in availableIds } +
             database.categoryConfigs.count { it.subsId !in availableIds } +
@@ -72,6 +85,22 @@ internal fun planSubscriptionRestore(
             database.globalGroupConfigs.count { it.subsId !in availableIds },
     )
 }
+
+// A placeholder must be recognizable after a locale change and older than any normal version.
+private const val RECOVERY_VERSION = Int.MIN_VALUE
+
+internal fun RawSubscription.isRecoveryPlaceholderFor(item: SubsItem?): Boolean =
+    id >= 0 && item != null && item.updateUrl != null && item.updateUrl == updateUrl &&
+        (version == RECOVERY_VERSION || (version == -1 && name == "恢复后重新刷新订阅")) &&
+        author == null && supportUri == null && checkUpdateUrl == null &&
+        apps.isEmpty() && categories.isEmpty() && globalGroups.isEmpty()
+
+internal fun SubsItem.recoveryPlaceholder() = RawSubscription(
+    id = id,
+    name = UiStrings.backup_subscription_pending,
+    version = RECOVERY_VERSION,
+    updateUrl = updateUrl,
+)
 
 private fun isPristineLocalPlaceholder(text: String, localName: String): Boolean {
     // Strict decoding rejects unknown user fields; RawSubscription equality is identity-based.

@@ -1,3 +1,4 @@
+// GKD-XA modification: identify superseded START requests by generation. See gkd-priv-ui/README.md.
 package priv.kit.ui.adb.pairing
 
 import androidx.annotation.RestrictTo
@@ -32,6 +33,12 @@ public sealed interface PrivilegeAdbPairingNotificationEvent {
 
     public data class Stop public constructor(
         public override val ownerId: String,
+    ) : PrivilegeAdbPairingNotificationEvent
+
+    /** Terminal response for a queued START superseded before it reached the service. */
+    public data class StartRejected public constructor(
+        public override val ownerId: String,
+        public val requestGeneration: Long,
     ) : PrivilegeAdbPairingNotificationEvent
 
     public data class Detached public constructor(

@@ -1,6 +1,8 @@
 package li.gkd.app.util
 
 import android.content.ClipData
+import android.content.ClipDescription
+import android.os.Build
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
@@ -117,14 +119,14 @@ object ToastUtils {
         })
     }
 
-    private var triggerTime = 0L
     private const val triggerInterval = 2000L
+    private val actionToastThrottle = ThrottleTimer(interval = triggerInterval + 100)
     fun showActionToast(rule: ResolvedRule) {
         if (!storeFlow.value.toastWhenClick) return
         runMainPost {
-            val t = System.currentTimeMillis()
-            if (t - triggerTime > triggerInterval + 100) { // 100ms 保证二次显示的时候上一次已经完全消失
-                triggerTime = t
+
+            if (actionToastThrottle.expired()) { // 100ms 保证二次显示的时候上一次已经完全消失
+
                 val text = ActionToastTemplate.render(
                     storeFlow.value.actionToast,
                     rule.rule.name.toString(),
@@ -196,8 +198,12 @@ object ToastUtils {
             } else {
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
             }
+            if (type == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY && AndroidTarget.S) {
+                alpha = 0.8f
+            }
             format = PixelFormat.TRANSLUCENT
             flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
@@ -208,7 +214,12 @@ object ToastUtils {
             y = toastYOffset
             windowAnimations = android.R.style.Animation_Toast
         }
-        wm.addView(textView, layoutParams)
+        try {
+            wm.addView(textView, layoutParams)
+        } catch (_: Exception) {
+            showSystemToast(message)
+            return
+        }
         val cancel: () -> Unit = {
             cancelCustomToast = null
             try {
@@ -225,7 +236,13 @@ object ToastUtils {
     }
 
     fun copyText(text: String) {
-        app.clipboardManager.setPrimaryClip(ClipData.newPlainText(app.packageName, text))
+        val clip = ClipData.newPlainText(app.packageName, text)
+        if (Build.VERSION.SDK_INT >= 33) {
+            clip.description.extras = android.os.PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        app.clipboardManager.setPrimaryClip(clip)
         toast(UiStrings.copy_success)
     }
 

@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
+import java.net.URI
 import java.nio.file.Files
 
 /** Fail closed for recovery files and arbitrary binaries; diagnostic text never carries credentials. */
@@ -15,15 +16,22 @@ internal object DiagnosticFiles {
     private val secretKey = Regex("(?i)(api.?key|authorization|cookie|token|password|secret|credential)")
     private val jsonSecret = Regex("""(?i)("[^"]*(?:api.?key|authorization|cookie|token|password|secret|credential)[^"]*"\s*:\s*)"(?:\\.|[^"\\])*"""")
     private val headerValue = Regex("""(?i)("value"\s*:\s*)"(?:\\.|[^"\\])*"""")
-    private val plainSecret = Regex("""(?i)\b((?:api[-_ ]?key|authorization|cookie|token|password|secret|credential)\s*[=:]\s*)(?:bearer\s+)?[^\r\n,}\]]+""")
+    // Bounded affixes catch access_token/private_token/githubToken without quadratic scans of long dotted text.
+    private const val CREDENTIAL_FIELD = """\b[\w.-]{0,64}(?:api[-_ ]?key|authorization|cookie|token|password|secret|credential)[\w-]{0,64}\s*[=:]\s*"""
+    private val plainSecret = Regex(
+        """(?i)(?<=[?&])($CREDENTIAL_FIELD)(?:bearer\s+)?[^&#\s,}\]]+|($CREDENTIAL_FIELD)(?:bearer\s+)?[^\r\n,}\]]+""",
+    )
     private val bearer = Regex("""(?i)\bbearer\s+[^\s,}"']+""")
+    private val urlUserInfo = Regex("""(?i)\b([a-z][a-z0-9+.-]{0,15}://)[^\s/?#@]+@""")
+    private val urlKey = Regex("(?i)ur[il]$")
 
     fun redact(text: String): String {
         val structured = runCatching { parser.parseToJsonElement(text) }.getOrNull()
         if (structured is JsonObject || structured is JsonArray) return sanitize(structured).toString()
-        return text.replace(jsonSecret) { it.groupValues[1] + "\"$MASK\"" }
+        return text.replace(urlUserInfo) { it.groupValues[1] + "$MASK@" }
+            .replace(jsonSecret) { it.groupValues[1] + "\"$MASK\"" }
             .replace(headerValue) { it.groupValues[1] + "\"$MASK\"" }
-            .replace(plainSecret) { it.groupValues[1] + MASK }
+            .replace(plainSecret) { (it.groups[1]?.value ?: it.groupValues[2]) + MASK }
             .replace(bearer, "Bearer $MASK")
     }
 
@@ -32,6 +40,7 @@ internal object DiagnosticFiles {
             when {
                 secretKey.containsMatchIn(key) -> JsonPrimitive(MASK)
                 key.equals("value", true) && value.keys.any { it.equals("name", true) || it.equals("key", true) } -> JsonPrimitive(MASK)
+                urlKey.containsMatchIn(key) && child is JsonPrimitive && child.isString -> JsonPrimitive(redactUrl(child.content))
                 child is JsonPrimitive && child.isString -> JsonPrimitive(redact(child.content))
                 else -> sanitize(child)
             }
@@ -41,6 +50,14 @@ internal object DiagnosticFiles {
         else -> value
     }
 
+    /** A structured diagnostic URL contains only its scheme, authority and path. */
+    private fun redactUrl(text: String): String {
+        val uri = runCatching { URI(text) }.getOrNull() ?: return MASK
+        val scheme = uri.scheme ?: return MASK
+        val authority = uri.rawAuthority?.substringAfterLast('@')?.takeIf { it.isNotEmpty() } ?: return MASK
+        return redact("$scheme://$authority${uri.rawPath.orEmpty()}")
+    }
+
     fun allowed(file: File): Boolean {
         val name = file.name.lowercase()
         return !name.contains(".corrupt") && !name.contains(".tmp") && !name.endsWith(".bak") &&
@@ -48,11 +65,10 @@ internal object DiagnosticFiles {
             !listOf("cookie", "credential", "token", "secret").any(name::contains)
     }
 
-    fun copySnapshots(source: File, target: File, since: Long?, capturedAt: Long, budget: DiagnosticBudget) {
-        if (since == null) return
-        source.listFiles()?.forEach { directory ->
-            val id = directory.name.toLongOrNull()
-            if (id != null && id.toString() == directory.name && id in since..capturedAt && directory.isDirectory) {
+    fun copySnapshots(source: File, target: File, selectedSnapshotIds: Collection<Long>, budget: DiagnosticBudget) {
+        selectedSnapshotIds.forEach { id ->
+            val directory = source.resolve(id.toString())
+            if (directory.isDirectory) {
                 copyTree(directory, target.resolve(directory.name), allowImages = true, budget = budget)
             }
         }

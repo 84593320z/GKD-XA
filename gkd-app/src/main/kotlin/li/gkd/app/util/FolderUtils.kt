@@ -98,6 +98,18 @@ object FolderUtils {
         }
     }
 
+    /** Leave an unpublished backup in sharedDir for the usual one-hour cache expiry. */
+    internal suspend fun saveBackupToDownloads(
+        create: suspend () -> File,
+        delete: suspend (File) -> Unit,
+        save: suspend (File) -> Boolean,
+    ): Boolean {
+        val file = create()
+        if (!save(file)) return false
+        withContext(NonCancellable) { delete(file) }
+        return true
+    }
+
     suspend fun <T> withTemporaryZip(
         create: suspend () -> File,
         delete: suspend (File) -> Unit,
@@ -130,13 +142,15 @@ object FolderUtils {
         val tempDir = createGkdTempDir()
         val budget = li.gkd.app.data.backup.DiagnosticBudget()
         try {
-            li.gkd.app.data.backup.BackupManager.writeDiagnostics(tempDir, budget, since, capturedAt)
+            val selectedSnapshotIds = li.gkd.app.data.backup.BackupManager.writeDiagnostics(
+                tempDir, budget, since, capturedAt,
+            )
             listOf(logFolder, crashFolder, app.noBackupFilesDir.resolve("crash-mirror")).forEach { source ->
                 li.gkd.app.data.backup.DiagnosticFiles.copyTree(source, tempDir.resolve(source.name), budget = budget)
             }
             // Screenshots are included only for the range chosen for this export.
             li.gkd.app.data.backup.DiagnosticFiles.copySnapshots(
-                snapshotFolder, tempDir.resolve("snapshot"), since, capturedAt, budget,
+                snapshotFolder, tempDir.resolve("snapshot"), selectedSnapshotIds, budget,
             )
             budget.writeProducedText(tempDir.resolve("source-paths.txt")) { output ->
                 app.assets.open("source-paths.txt").use { it.copyTo(output) }

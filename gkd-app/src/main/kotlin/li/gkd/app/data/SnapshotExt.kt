@@ -8,4 +8,4 @@ val Snapshot.screenshotFile
     get() = SnapshotRepository.screenshotFile(id)
 
 val Snapshot.date: String
-    get() = id.format("MM-dd HH:mm:ss")
+    get() = (capturedAt ?: id).format("MM-dd HH:mm:ss")

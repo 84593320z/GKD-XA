@@ -6,7 +6,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** Submission acceptance is not completion. Late/duplicate callbacks are harmless. */
 internal suspend fun awaitSubmittedAction(
     timeoutMillis: Long,
-    submit: ((completed: Boolean) -> Unit) -> Boolean,
+    submit: suspend ((completed: Boolean) -> Unit) -> Boolean,
 ): Boolean = withTimeoutOrNull(timeoutMillis) {
     val completion = CompletableDeferred<Boolean>()
     try {

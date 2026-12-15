@@ -1,27 +1,26 @@
 package li.gkd.app.util
 
 import java.io.File
-import kotlinx.serialization.json.Json
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 /**
- * version/stable.json 与 version/beta.json 既是发版流程的输入，也是「测试版」更新通道实际返回的响应体。
- * 它们靠手工拼装、CI 只回填 fileSize，所以把「改了一个字段忘了另一个」钉成构建门禁。
+ * 两个在线通道各自停留在已发布版本。候选版本由发布脚本生成，核验通过后才写回对应通道。
  */
 class UpdateChannelMetadataTest {
     // CHANGELOG.md 顶部小节标题允许带预发布后缀（## v1.4.5-beta-1（2026-…）），
     // 但不能把紧跟的中文括号日期吞进去。
     private val CHANGELOG_SECTION = Regex("^## (v\\d+\\.\\d+\\.\\d+[^\\s（]*)", RegexOption.MULTILINE)
 
-    private val channelJson = Json {
-        ignoreUnknownKeys = true
-        explicitNulls = false
-    }
+    @get:Rule
+    val temp = TemporaryFolder()
 
     private val repoRoot: File by lazy {
         generateSequence(File(System.getProperty("user.dir")).absoluteFile) { it.parentFile }
@@ -29,10 +28,10 @@ class UpdateChannelMetadataTest {
             ?: error("找不到同时包含 version/stable.json 与 CHANGELOG.md 的仓库根目录")
     }
 
-    private fun readChannel(name: String): Pair<NewVersion, String> {
-        val text = File(repoRoot, "version/$name.json").readText()
-        val element = channelJson.parseToJsonElement(text)
-        val version: NewVersion = channelJson.decodeFromString(text)
+    private fun readChannel(file: File): Pair<NewVersion, String> {
+        val text = file.readText()
+        val element = json.parseToJsonElement(text)
+        val version = json.decodeFromString<NewVersion>(text)
         val changelog = element.jsonObject["changelog"]?.jsonPrimitive?.contentOrNull ?: ""
         return version to changelog
     }
@@ -40,8 +39,11 @@ class UpdateChannelMetadataTest {
     @Test
     fun everyChannelFieldIsSelfConsistent() {
         listOf("stable", "beta").forEach { name ->
-            val (version, changelog) = readChannel(name)
+            val (version, changelog) = readChannel(File(repoRoot, "version/$name.json"))
             val tag = "v${version.versionName}"
+            if (name == "stable") {
+                assertTrue("稳定通道只能使用正式版本号", tag.matches(Regex("""v(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){2}""")))
+            }
 
             // 0 explicitly means not built yet; the tag pipeline fills the exact artifact values.
             assertTrue("$name.json fileSize 无效: ${version.fileSize}",
@@ -51,31 +53,16 @@ class UpdateChannelMetadataTest {
                 assertTrue("$name.json 有哈希时必须有真实文件大小", version.fileSize > 1_000_000L)
             }
 
-            assertTrue("$name.json downloadUrl 与 versionName 不是同一个 tag",
-                version.downloadUrl.contains("/releases/download/$tag/"))
-            assertTrue("$name.json downloadUrl 附件名不符合 GKD-XA-<tag>.apk",
-                version.downloadUrl.endsWith("GKD-XA-$tag.apk"))
-
-            // 真正的「改了一个忘另一个」是 JSON 与 build.gradle.kts 不一致：
-            // JSON 里的 versionCode 必须等于 META.versionCode（gradle 手工 bump 的那个数），
-            // 用户侧比较用的就是这个数；tag 解析出的 10404 是另一套编号，不能拿来当断言。
-            val gradle = File(repoRoot, "gkd-app/build.gradle.kts").readText()
-            val gradleCode = Regex("""versionCode\s*=\s*(\d+)""").find(gradle)
-                ?.groupValues?.get(1)?.toInt()
-            val gradleName = Regex("""versionName\s*=\s*"([^"]+)"""").find(gradle)
-                ?.groupValues?.get(1)
-            assertEquals("$name.json versionCode 与 gkd-app/build.gradle.kts 不一致",
-                gradleCode, version.versionCode)
-            assertEquals("$name.json versionName 与 gkd-app/build.gradle.kts 不一致",
-                gradleName, version.versionName)
+            assertEquals("$name.json downloadUrl 与版本不一致",
+                "https://github.com/84593320z/GKD-XA/releases/download/$tag/GKD-XA-$tag.apk",
+                version.downloadUrl)
 
             val head = version.versionLogs.firstOrNull()
             assertTrue("$name.json versionLogs 为空", head != null)
             assertEquals("$name.json 更新日志首条不是当前版本", version.versionName, head!!.name)
             assertEquals("$name.json 更新日志首条 code 不是当前 versionCode",
                 version.versionCode, head.code)
-            assertTrue("$name.json 的 changelog 首行没写当前版本（复制上一版忘了改）",
-                changelog.startsWith(tag))
+            assertEquals("$name.json 的 changelog 首行没写当前版本", tag, changelog.lineSequence().first())
 
             val codes = version.versionLogs.map { it.code }
             assertEquals("$name.json versionLogs 必须按 versionCode 倒序",
@@ -85,11 +72,44 @@ class UpdateChannelMetadataTest {
     }
 
     @Test
-    fun changelogTopSectionMatchesStableChannelVersion() {
-        val (version, _) = readChannel("stable")
+    fun changelogTopSectionMatchesTaggedSourceVersion() {
+        val gradle = File(repoRoot, "gkd-app/build.gradle.kts").readText()
+        val versionName = requireNotNull(Regex("""versionName\s*=\s*"([^"]+)"""").find(gradle))
+            .groupValues[1]
         val header = CHANGELOG_SECTION.find(File(repoRoot, "CHANGELOG.md").readText())
             ?.groupValues?.get(1)
-        assertEquals("CHANGELOG.md 顶部小节与 stable.json 版本不一致",
-            "v${version.versionName}", header)
+        assertEquals("CHANGELOG.md 顶部版本小节与源码版本不一致", "v$versionName", header)
+    }
+
+    @Test
+    fun clientDecodesPackagedAndPromotedChannelMetadata() {
+        // Run CI's package/backfill functions with offline SDK, Git and published API fixtures.
+        val python = System.getenv("GKD_TEST_PYTHON")
+            ?: if (File.separatorChar == '\\') "python" else "python3"
+        val log = temp.newFile("generator.log")
+        val process = ProcessBuilder(
+            python, "-B", "scripts/test_release_metadata.py", "--client-fixtures", temp.root.absolutePath,
+        ).directory(repoRoot).redirectErrorStream(true).redirectOutput(log).start()
+        if (!process.waitFor(45, TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            error("发布元数据生成超时")
+        }
+        assertEquals(log.readText(), 0, process.exitValue())
+
+        for ((channel, name, desc) in listOf(
+            Triple("stable", "1.5.2", "Release"),
+            Triple("beta", "1.5.2-beta.1", "Beta release"),
+        )) {
+            val (version, changelog) = readChannel(File(temp.root, "$channel.json"))
+            assertEquals(153, version.versionCode)
+            assertEquals(name, version.versionName)
+            assertEquals("v$name\n$desc", changelog)
+            assertEquals(VersionLog(name, 153, desc), version.versionLogs.first())
+            assertEquals(listOf(153, 152), version.versionLogs.map { it.code })
+            assertEquals("https://github.com/84593320z/GKD-XA/releases/download/v$name/GKD-XA-v$name.apk",
+                version.downloadUrl)
+            assertTrue(version.fileSize > 1_000_000L)
+            assertTrue(requireNotNull(version.sha256).matches(Regex("[a-f0-9]{64}")))
+        }
     }
 }

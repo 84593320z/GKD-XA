@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import li.gkd.app.text.UiStrings
 import li.gkd.app.ui.component.GkIcon
 import li.gkd.app.ui.component.PreferenceGroup
 import li.gkd.app.ui.style.GkShapes
@@ -181,7 +182,7 @@ fun AiPickerRow(
 
 /** 128000 -> 128K，1048576 -> 1M；0 表示未记录。 */
 fun formatTokens(count: Int): String = when {
-    count <= 0 -> "未知"
+    count <= 0 -> UiStrings.unknown
     count % 1_000_000 == 0 -> "${count / 1_000_000}M"
     count >= 1000 -> "${count / 1000}K"
     else -> count.toString()

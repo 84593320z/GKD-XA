@@ -12,6 +12,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -19,14 +20,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import li.gkd.app.MainViewModel
+import li.gkd.app.R
 import li.gkd.app.feature.log.A11yEventLogRoute
 import li.gkd.app.feature.log.ActivityLogRoute
 import li.gkd.app.feature.settings.ai.AiProvidersPageRoute
@@ -128,7 +134,7 @@ private fun AdvancedContent() {
                 .verticalScroll(rememberScrollState())
                 .padding(contentPadding),
         ) {
-            PreferenceGroup(title = "快照与 AI", showTop = false) {
+            PreferenceGroup(title = stringResource(R.string.settings_snapshot_and_ai), showTop = false) {
                 SettingItem(
                     title = UiStrings.snapshot_records,
                     subtitle = UiStrings.snapshot_records_description,
@@ -150,12 +156,12 @@ private fun AdvancedContent() {
                     },
                 )
                 TextSwitch(
-                    title = "启用 AI 规则",
-                    subtitle = "此开关控制自动捕获；手动选择“快照并生成规则”仍会生成",
+                    title = stringResource(R.string.settings_ai_enable),
+                    subtitle = stringResource(R.string.settings_ai_enable_hint),
                     checked = store.aiEnable,
                     onCheckedChange = { enabled ->
                         if (enabled && store.activeAiProvider()?.usable != true) {
-                            toast("请先配置并启用一个 AI 服务商")
+                            toast(UiStrings.settings_ai_provider_required)
                             mainVm.navigatePage(AiProvidersPageRoute)
                             return@TextSwitch
                         }
@@ -163,14 +169,14 @@ private fun AdvancedContent() {
                     },
                 )
                 SettingItem(
-                    title = "AI 服务商",
-                    subtitle = "管理多个服务商，配置模型、请求头与生成参数",
+                    title = stringResource(R.string.ai_provider_title),
+                    subtitle = stringResource(R.string.settings_ai_providers_hint),
                     imageVector = GkIcons.Edit,
                     onClick = { mainVm.navigatePage(AiProvidersPageRoute) },
                 )
             }
 
-            PreferenceGroup(title = "HTTP 调试") {
+            PreferenceGroup(title = UiStrings.settings_more_http_debugging) {
                 HttpServiceItem(
                     running = httpServer != null,
                     settingsSelected = showHttpSettingsDialog,
@@ -198,13 +204,13 @@ private fun AdvancedContent() {
                             .background(MiuixTheme.colorScheme.surfaceContainerHigh),
                     ) {
                         TextSwitch(
-                            title = "允许局域网调试",
-                            subtitle = "仅在本次运行生效。连接可读取快照、修改规则并操作屏幕；凭据 30 分钟后失效，请只在可信网络使用",
+                            title = UiStrings.settings_more_lan_debugging,
+                            subtitle = UiStrings.settings_more_lan_debugging_hint,
                             checked = allowHttpLan,
                             onCheckedChange = scope.launchUiAction { enabled ->
                                 if (!enabled || mainVm.dialogRequests.confirm(
-                                        title = "允许局域网调试",
-                                        text = "持有本次连接凭据的人可读取快照并操作屏幕。HTTP 不加密，请勿在公共 Wi-Fi 开启。",
+                                        title = UiStrings.settings_more_lan_debugging,
+                                        text = UiStrings.settings_more_lan_debugging_warning,
                                     )) {
                                     HttpService.allowLanFlow.value = enabled
                                 }
@@ -212,8 +218,8 @@ private fun AdvancedContent() {
                         )
                         if (httpServer != null) {
                             SettingItem(
-                                title = "复制本次 API 访问凭据",
-                                subtitle = "供可信调试客户端作为 Bearer 凭据使用；关闭服务后失效",
+                                title = UiStrings.settings_more_copy_api_token,
+                                subtitle = UiStrings.settings_more_copy_api_token_hint,
                                 imageVector = GkIcons.ContentCopy,
                                 onClick = { HttpService.sessionToken()?.let { copyText(it) } },
                             )
@@ -238,7 +244,7 @@ private fun AdvancedContent() {
                 }
             }
 
-            PreferenceGroup(title = "界面监视") {
+            PreferenceGroup(title = UiStrings.settings_more_screen_monitoring) {
                 TextSwitch(
                     title = UiStrings.activity_service_label,
                     subtitle = UiStrings.activity_service_description,
@@ -298,7 +304,7 @@ private fun AdvancedContent() {
                 )
             }
 
-            PreferenceGroup(title = "日志与工具") {
+            PreferenceGroup(title = UiStrings.settings_more_logs_tools) {
                 SettingItem(
                     title = UiStrings.activity_log_title,
                     subtitle = UiStrings.activity_switch_logs,
@@ -394,7 +400,7 @@ private fun HttpServiceItem(
                 ),
             ) {
                 Text(
-                    text = "点击链接连接本次调试会话（30 分钟有效，关闭后失效）",
+                    text = UiStrings.settings_more_debug_session_hint,
                     style = MiuixTheme.textStyles.footnote1,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 )
@@ -463,7 +469,17 @@ private fun EditHttpPortDialog(
 private fun ExternalCallCommandDialog(onDismissRequest: () -> Unit) {
     var tokenVisible by rememberSaveable { mutableStateOf(false) }
     val service = ExposeService::class.componentName.flattenToShortString()
-    val token = ExternalCallTokens.token
+    var token by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(Unit) {
+        try {
+            token = ExternalCallTokens.loadToken()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            toast(UiStrings.settings_write_failed(UiStrings.external_call_reset_token), forced = true)
+        }
+    }
     val displayToken = if (tokenVisible) token else token.maskedToken()
     PerfAlertDialog(
         onDismissRequest = onDismissRequest,
@@ -481,12 +497,31 @@ private fun ExternalCallCommandDialog(onDismissRequest: () -> Unit) {
                         .clickable(onClickLabel = UiStrings.token_toggle) { tokenVisible = !tokenVisible },
                 )
                 Text(text = UiStrings.external_call_command_description, style = MiuixTheme.textStyles.body2)
+                TextButton(
+                    text = UiStrings.external_call_reset_token,
+                    onClick = {
+                        scope.launch {
+                            try {
+                                token = ExternalCallTokens.reset()
+                                tokenVisible = true
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (_: Exception) {
+                                toast(UiStrings.settings_write_failed(UiStrings.external_call_reset_token), forced = true)
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         },
         confirmButton = {
             TextButton(
                 text = UiStrings.action_copy,
-                onClick = { copyText(UiStrings.external_call_command(service, token)) },
+                onClick = {
+                    if (token.isNotEmpty()) copyText(UiStrings.external_call_command(service, token))
+                    else toast(UiStrings.settings_write_failed(UiStrings.external_call_reset_token), forced = true)
+                },
                 modifier = Modifier.weight(1f),
                 colors = ButtonDefaults.textButtonColorsPrimary(),
             )

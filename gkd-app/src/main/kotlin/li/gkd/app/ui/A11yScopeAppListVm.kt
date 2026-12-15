@@ -26,7 +26,7 @@ class A11yScopeAppListVm(mainVm: MainViewModel) : BaseViewModel() {
 
     val showSearchBarFlow: StateFlow<Boolean>
         field = MutableStateFlow(false)
-    val appInfosFlow = appFilter.appListFlow
+    internal val filterStateFlow = appFilter.filterStateFlow
 
     val editableFlow: StateFlow<Boolean>
         field = MutableStateFlow(false)

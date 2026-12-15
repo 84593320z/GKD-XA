@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import li.gkd.app.text.UiStrings
 import li.gkd.app.META
@@ -15,6 +16,7 @@ import li.gkd.app.a11y.useA11yServiceEnabledFlow
 import li.gkd.app.app
 import li.gkd.app.notif.NotificationCatalog
 import li.gkd.app.permission.PermissionStates
+import li.gkd.app.platform.lifecycle.MainActivityVisibility
 import li.gkd.app.priv.PrivilegeServiceStatus
 import li.gkd.app.priv.privilegeServiceStatusFlow
 import li.gkd.app.priv.uiAutomationFlow
@@ -95,7 +97,9 @@ class StatusService : LifecycleHookService() {
             startToastDelayMillis = if (app.justStarted) 1000 else 0,
         )
         onCreated {
-            if (!defaultStatusNotification.startForeground()) return@onCreated
+            // LifecycleHookService already promoted the bootstrap notification with this ID.
+            // Replace its content through notify; do not repeat foreground checks/startForeground.
+            defaultStatusNotification.update()
             lifecycleScope.launch {
                 combine(
                     A11yService.connectionStateFlow,
@@ -110,12 +114,14 @@ class StatusService : LifecycleHookService() {
                     actionCountFlow.debounce(1000L.milliseconds),
                 ) {
                     statusTriple()
-                }.collect {
+                }.distinctUntilChanged().collect {
+                    // 上面已经 startForeground 过：之后内容不变就不刷新；变了只按同 id 重发通知，
+                    // 不再每次都走前台预检（API 34+ 还有 getServiceInfo IPC）和 startForeground。
                     NotificationCatalog.status(
                         title = it.first,
                         text = it.second,
                         uri = it.third,
-                    ).startForeground()
+                    ).update()
                 }
             }
         }
@@ -138,7 +144,8 @@ class StatusService : LifecycleHookService() {
 
         val needRestart get() = !isRunning.value && shouldKeepBootWake
 
-        private fun start() = IntentUtils.startForegroundServiceByClass(StatusService::class)
+        private fun start(toastOnFailure: Boolean = true) =
+            IntentUtils.startForegroundServiceByClass(StatusService::class, toastOnFailure = toastOnFailure)
         private fun stop() = IntentUtils.stopServiceByClass(StatusService::class)
 
         internal fun setEnabled(enabled: Boolean) {
@@ -153,13 +160,14 @@ class StatusService : LifecycleHookService() {
         }
 
         private var lastAutoStart: Long? = null
-        fun autoStart() {
+        /** 自动拉起默认仅在界面可见时提示。周期任务和全局同步始终传 false。 */
+        fun autoStart(toastOnFailure: Boolean = MainActivityVisibility.isVisible) {
             synchronized(lifecycleLock) {
                 if (!needRestart) return
                 val now = SystemClock.elapsedRealtime()
                 if (lastAutoStart?.let { now - it < 1000 } == true) return
                 // Android may reject a background FGS start even when these permissions are granted.
-                start()
+                start(toastOnFailure)
                 lastAutoStart = now
             }
         }

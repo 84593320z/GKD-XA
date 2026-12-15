@@ -87,6 +87,13 @@ data class AiConfig(
 fun newAiProviderId(): String = java.util.UUID.randomUUID().toString()
 
 @Serializable
+enum class MiuixBlurPreference {
+    AUTO,
+    ENABLED,
+    DISABLED,
+}
+
+@Serializable
 data class SettingsStore(
     val enableAutomator: Boolean = false,
     val automatorMode: Int = AutomatorModeOption.A11yMode.value,
@@ -98,6 +105,7 @@ data class SettingsStore(
     val screenshotEventSelector: String = "",
     val httpServerPort: Int = 8888,
     val updateSubsInterval: Long = UpdateTimeOption.Everyday.value,
+    val autoRefreshLastAttempt: Long? = null,
     val captureVolumeChange: Boolean = false,
     val toastWhenClick: Boolean = true,
     val actionToast: String = META.appName,
@@ -106,7 +114,9 @@ data class SettingsStore(
     val autoSaveSnapshotToDownloads: Boolean = false,
     val enableDarkTheme: Boolean? = null,
     val enableDynamicColor: Boolean = true,
-    /** MIUIX：顶栏/底栏模糊（需 RuntimeShader） */
+    /** 顶栏/底栏模糊偏好：自动跟随设备策略，或保持用户显式开关。 */
+    val miuixBlurPreference: MiuixBlurPreference = MiuixBlurPreference.AUTO,
+    /** MIUIX：顶栏/底栏模糊的有效值，兼容现有 UI 消费者。 */
     val enableMiuixBlur: Boolean = true,
     /** MIUIX：悬浮底栏（关闭时使用停靠底栏） */
     val useFloatingNavBar: Boolean = false,
@@ -186,20 +196,60 @@ data class SettingsStore(
 
 /** 旧版只有一份 aiConfig：首次加载时展开成一个服务商，之后不再读取旧字段。 */
 fun SettingsStore.migrateAiProviders(): SettingsStore {
-    if (aiProviders.isNotEmpty()) return this
+    if (aiProviders.isNotEmpty()) return normalizeAiProviderIdentities()
     val legacy = aiConfig ?: return this
     if (legacy.apiUrl.isBlank() && legacy.apiKey.isBlank() && legacy.model.isBlank()) {
         return copy(aiConfig = null)
     }
-    val provider = legacy.copy(
-        id = newAiProviderId(),
-        name = legacy.name.ifBlank { legacy.model.ifBlank { "默认服务商" } },
-        model = legacy.model.trim(),
-        models = legacy.model.trim().takeIf { it.isNotEmpty() }?.let { listOf(AiModel(it)) }.orEmpty(),
-    )
+    val provider = legacy.toMigratedAiProvider()
     return copy(
         aiConfig = null,
         aiProviders = listOf(provider),
         aiActiveProviderId = provider.id,
+    )
+}
+
+/**
+ * Old or externally edited backups can contain duplicate (or blank) identity keys. The UI uses
+ * provider IDs for mutations and model IDs for lazy-list keys, so keep the first occurrence and
+ * repair later provider IDs; preserve the first model row for each non-blank model ID.
+ */
+private fun SettingsStore.normalizeAiProviderIdentities(): SettingsStore {
+    val reserved = aiProviders.mapTo(mutableSetOf()) { it.id }
+    val usedIds = mutableSetOf<String>()
+    val selected = aiProviders.indexOfFirst { it.id == aiActiveProviderId && it.enabled }
+    val normalized = aiProviders.mapIndexed { index, provider ->
+        val id = if (provider.id.isNotBlank() && usedIds.add(provider.id)) provider.id else {
+            // Reading a settings file doesn't rewrite it. Keep repaired routes stable on cold start.
+            var attempt = 0
+            var candidate: String
+            do {
+                val seed = "gkd-provider-$index-${attempt++}"
+                candidate = java.util.UUID.nameUUIDFromBytes(seed.encodeToByteArray()).toString()
+            } while (!reserved.add(candidate))
+            candidate
+        }
+        val models = provider.models.asSequence()
+            .filter { it.modelId.isNotBlank() }
+            .distinctBy { it.modelId }
+            .toList()
+        if (id == provider.id && models == provider.models) provider
+        else provider.copy(id = id, models = models)
+    }
+    return if (normalized == aiProviders) this else copy(
+        aiProviders = normalized,
+        aiActiveProviderId = normalized.getOrNull(selected)?.id ?: aiActiveProviderId,
+    )
+}
+
+/** Pure legacy mapping so its user-visible fallback can be tested without application startup. */
+internal fun AiConfig.toMigratedAiProvider(): AiConfig {
+    val migratedModel = model.trim()
+    return copy(
+        id = newAiProviderId(),
+        // Keep an absent legacy name locale-neutral; the UI supplies its localized unnamed label.
+        name = name.ifBlank { migratedModel },
+        model = migratedModel,
+        models = migratedModel.takeIf { it.isNotEmpty() }?.let { listOf(AiModel(it)) }.orEmpty(),
     )
 }

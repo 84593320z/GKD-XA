@@ -1,6 +1,6 @@
 package li.gkd.app.ui.home
 
-import android.net.Uri
+import li.gkd.app.MainActivity
 import li.gkd.app.app
 import li.gkd.app.text.UiStrings
 import li.gkd.app.service.fixRestartAutomatorService
@@ -8,7 +8,7 @@ import li.gkd.app.store.AppStore.storeFlow
 import li.gkd.app.store.AppStore
 import li.gkd.app.ui.share.BaseViewModel
 import li.gkd.app.data.backup.BackupManager
-import li.gkd.app.util.ToastUtils.toast
+import li.gkd.app.data.settings.MiuixBlurPreference
 import li.gkd.app.util.applyPredictiveBackEnabled
 import java.io.File
 
@@ -56,8 +56,8 @@ class SettingsVm : BaseViewModel() {
         AppStore.updateSettings { it.copy(enableDynamicColor = enabled) }
     }
 
-    fun setMiuixBlur(enabled: Boolean) {
-        AppStore.updateSettings { it.copy(enableMiuixBlur = enabled) }
+    fun setMiuixBlurPreference(preference: MiuixBlurPreference) {
+        AppStore.updateSettings { it.copy(miuixBlurPreference = preference) }
     }
 
     fun setFloatingNavBar(enabled: Boolean) {
@@ -73,15 +73,10 @@ class SettingsVm : BaseViewModel() {
         app.applyPredictiveBackEnabled(enabled)
     }
 
-    suspend fun importBackup(uri: Uri) {
-        toast(UiStrings.backup_import_progress)
-        val result = BackupManager.importData(uri)
-        toast(when {
-            result.refreshError != null -> "备份已导入，但刷新失败，请重启应用"
-            result.skippedCount > 0 -> UiStrings.backup_import_skipped_config_count(result.skippedCount)
-            else -> UiStrings.import_success
-        })
+    suspend fun exportBackup(): File = BackupManager.exportData { count ->
+        MainActivity.awaitCurrentResumed().mainVm.dialogRequests.showMessage(
+            title = UiStrings.backup_export,
+            text = UiStrings.backup_export_missing_bodies(count),
+        )
     }
-
-    suspend fun exportBackup(): File = BackupManager.exportData()
 }

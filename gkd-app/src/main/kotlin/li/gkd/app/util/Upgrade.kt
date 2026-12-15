@@ -19,6 +19,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -35,10 +36,13 @@ import li.gkd.app.platform.verifyUpdatePackage
 import li.gkd.app.platform.PrivilegedInstallResult
 import li.gkd.app.store.FileStateStore
 import li.gkd.app.store.AppStore.storeFlow
+import li.gkd.app.ui.share.logUiError
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.ui.component.GkAlertDialog
 import li.songe.codeorigin.CallSite
 import java.io.File
 import java.net.URI
+import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
@@ -93,22 +97,74 @@ data class VersionLog(
 )
 
 private fun String.parseGitHubTime(): Long? {
+    if (!Regex("""[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z""").matches(this)) return null
     return runCatching {
-        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+            isLenient = false
             timeZone = TimeZone.getTimeZone("UTC")
-        }.parse(this)?.time
+        }
+        val position = ParsePosition(0)
+        format.parse(this, position)?.takeIf { position.index == length }?.time
     }.getOrNull()
+}
+
+private fun compareNumericIdentifiers(left: String, right: String): Int =
+    left.length.compareTo(right.length).takeIf { it != 0 } ?: left.compareTo(right)
+
+internal fun compareSemanticVersionTags(candidate: String, current: String): Int? {
+    data class Parsed(val core: List<String>, val prerelease: List<String>?)
+    fun isNumericIdentifier(value: String): Boolean =
+        value.isNotEmpty() && value.all { it in '0'..'9' }
+
+    fun parse(value: String): Parsed? {
+        val match = Regex("""^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$""").matchEntire(value) ?: return null
+        val core = match.groupValues.drop(1).take(3)
+        val prerelease = match.groupValues[4].takeIf(String::isNotEmpty)?.split(".")
+        if (prerelease?.any { isNumericIdentifier(it) && it.length > 1 && it[0] == '0' } == true) return null
+        // The optional +metadata group is syntax-checked above and omitted from precedence.
+        return Parsed(core, prerelease)
+    }
+    val newer = parse(candidate) ?: return null
+    val older = parse(current) ?: return null
+    for ((a, b) in newer.core.zip(older.core)) {
+        val comparison = compareNumericIdentifiers(a, b)
+        if (comparison != 0) return comparison
+    }
+    if (newer.prerelease == null) return if (older.prerelease == null) 0 else 1
+    if (older.prerelease == null) return -1
+    for ((a, b) in newer.prerelease.zip(older.prerelease)) {
+        if (a == b) continue
+        val aNumeric = isNumericIdentifier(a)
+        val bNumeric = isNumericIdentifier(b)
+        return when {
+            aNumeric && bNumeric -> compareNumericIdentifiers(a, b)
+            aNumeric -> -1
+            bNumeric -> 1
+            else -> a.compareTo(b)
+        }
+    }
+    return newer.prerelease.size.compareTo(older.prerelease.size)
+}
+
+internal fun isNewerGitHubRelease(
+    candidateTag: String,
+    currentVersionName: String,
+    publishedAt: String?,
+    currentCommitTime: Long,
+): Boolean {
+    return compareSemanticVersionTags(candidateTag, currentVersionName)?.let { it > 0 }
+        ?: ((publishedAt?.parseGitHubTime() ?: 0L) > currentCommitTime)
 }
 
 private fun GitHubRelease.isNewerThanCurrent(): Boolean {
     if (tagName == META.tagName) return false
-    return (publishedAt?.parseGitHubTime() ?: 0L) > META.commitTime
+    return isNewerGitHubRelease(tagName, META.versionName, publishedAt, META.commitTime)
 }
 
 internal fun GitHubRelease.toNewVersion(): NewVersion {
-    val apkAsset = assets.firstOrNull { asset ->
-        asset.name.endsWith(".apk", ignoreCase = true)
-    } ?: error("未找到 APK 下载文件")
+    val expectedAssetName = "GKD-XA-$tagName.apk"
+    val apkAsset = assets.singleOrNull { asset -> asset.name == expectedAssetName }
+        ?: error("GitHub release must contain exactly one $expectedAssetName asset")
     return NewVersion(
         // GitHub tags do not encode Android versionCode. Read that from the verified APK.
         versionCode = null,
@@ -185,10 +241,10 @@ class UpdateStatus(val scope: CoroutineScope) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                logUiError("check update", e, loc = loc)
                 if (manual) {
-                    toast(e.message ?: e.stackTraceToString(), loc = "")
+                    toast(safeUiErrorMessage(e), loc = "")
                 }
-                throw e
             }
         }
     }
@@ -198,7 +254,7 @@ class UpdateStatus(val scope: CoroutineScope) {
     private fun startDownload(newVersion: NewVersion) {
         if (downloadJob?.isActive == true || installJob?.isActive == true) return
         if (updateInstallSessions.hasPendingInstallations) {
-            toast("上次安装结果尚未确认，请等待系统完成后检查应用版本")
+            toast(UiStrings.update_install_pending)
             return
         }
         downloadedVersion = newVersion
@@ -206,18 +262,21 @@ class UpdateStatus(val scope: CoroutineScope) {
         downloadJob = scope.launch(Dispatchers.IO) {
             var apkFile: File? = null
             try {
-                apkFile = downloadUpdateApk(client, newVersion.absoluteDownloadUrl, FolderUtils.sharedDir, newVersion.fileSize, expectedSha256 = newVersion.sha256) {
-                    downloadStatusFlow.value = LoadStatus.Loading(it)
+                apkFile = downloadUpdateApk(client, newVersion.absoluteDownloadUrl, FolderUtils.sharedDir, newVersion.fileSize, expectedSha256 = newVersion.sha256) { progress ->
+                    downloadStatusFlow.update { if (it is LoadStatus.Loading) LoadStatus.Loading(progress) else it }
                 }
                 verifyUpdatePackage(apkFile, newVersion.versionCode, newVersion.versionName)
-                downloadStatusFlow.value = LoadStatus.Success(apkFile)
-                apkFile = null // The success dialog now owns this file.
-            } catch (error: TimeoutCancellationException) {
-                downloadStatusFlow.value = LoadStatus.Failure(java.io.IOException("更新包下载超时，请重试", error))
-            } catch (error: CancellationException) {
-                throw error
+                ensureActive()
+                val current = downloadStatusFlow.value
+                if (current is LoadStatus.Loading && downloadStatusFlow.compareAndSet(current, LoadStatus.Success(apkFile))) {
+                    apkFile = null // The success dialog now owns this file.
+                }
             } catch (error: Exception) {
-                downloadStatusFlow.value = LoadStatus.Failure(error)
+                // Treat only the download's own deadline as failure. Parent cancellation stays silent.
+                ensureActive()
+                if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                logUiError("download or verify update", error)
+                downloadStatusFlow.update { if (it is LoadStatus.Loading) LoadStatus.Failure(error) else it }
             } finally {
                 apkFile?.delete()
                 downloadJob = null
@@ -270,22 +329,27 @@ class UpdateStatus(val scope: CoroutineScope) {
                             try {
                                 val activity = context as? MainActivity ?: return@launch
                                 if (!activity.mainVm.dialogRequests.confirm(
-                                        title = "确认分享完整备份",
-                                        text = "完整备份包含 AI 服务商凭据和 API Key；仅分享给你信任的接收方。",
-                                        confirmText = "继续分享",
+                                        title = UiStrings.backup_share_full_confirm,
+                                        text = UiStrings.backup_full_credentials_warning,
+                                        confirmText = UiStrings.backup_share_continue,
                                     )
                                 ) return@launch
-                                val file = BackupManager.exportData()
-                                activity.shareFile(file, "分享备份文件")
+                                val file = BackupManager.exportData { count ->
+                                    activity.mainVm.dialogRequests.showMessage(
+                                        UiStrings.backup_export,
+                                        UiStrings.backup_export_missing_bodies(count),
+                                    )
+                                }
+                                MainActivity.awaitCurrentResumed().shareFile(file, UiStrings.backup_share)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                LogUtils.d("export backup before update failed", e)
-                                toast("备份失败：${e.message ?: "未知错误"}")
+                                logUiError("export backup before update", e)
+                                toast(UiStrings.update_export_error(safeUiErrorMessage(e)))
                             }
                         }
                     }) {
-                        Text(text = "先备份")
+                        Text(text = UiStrings.update_backup_first)
                     }
                     GkActionButton(onClick = { newVersionFlow.value = null }) {
                         Text(text = UiStrings.action_cancel)
@@ -323,9 +387,7 @@ class UpdateStatus(val scope: CoroutineScope) {
                         confirmButton = {
                             GkActionButton(onClick = {
                                 downloadJob?.cancel()
-                                downloadStatusFlow.value = LoadStatus.Failure(
-                                    Exception(UiStrings.download_abort)
-                                )
+                                downloadStatusFlow.update { if (it is LoadStatus.Loading) null else it }
                             }) {
                                 Text(text = UiStrings.download_abort)
                             }
@@ -337,9 +399,7 @@ class UpdateStatus(val scope: CoroutineScope) {
                     GkAlertDialog(
                         title = { Text(text = UiStrings.download_failed) },
                         text = {
-                            Text(text = downloadStatusVal.exception.let {
-                                it.message ?: it.toString()
-                            })
+                            Text(text = safeUiErrorMessage(downloadStatusVal.exception))
                         },
                         onDismissRequest = { downloadStatusFlow.value = null },
                         confirmButton = {
@@ -381,7 +441,7 @@ class UpdateStatus(val scope: CoroutineScope) {
     private fun installDownloadedApk(file: File) {
         if (installJob?.isActive == true) return
         if (updateInstallSessions.hasPendingInstallations) {
-            toast("上次安装结果尚未确认，请等待系统完成后检查应用版本")
+            toast(UiStrings.update_install_pending)
             return
         }
         val version = downloadedVersion ?: return
@@ -389,17 +449,19 @@ class UpdateStatus(val scope: CoroutineScope) {
             try {
                 val verified = verifyUpdatePackage(file, version.versionCode, version.versionName)
                 try {
-                    BackupManager.createPreUpgradeBackup()
+                    BackupManager.createPreUpgradeBackup { count ->
+                        toast(UiStrings.backup_export_missing_bodies(count), forced = true)
+                    }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    LogUtils.d("pre-upgrade backup failed", error)
-                    toast("自动备份失败，已停止安装：" + (error.message ?: "未知错误"))
+                    logUiError("pre-upgrade backup", error)
+                    toast(UiStrings.update_backup_failed(safeUiErrorMessage(error)))
                     return@launch
                 }
                 // Backup may suspend while another UpdateStatus starts an installation.
                 if (updateInstallSessions.hasPendingInstallations) {
-                    toast("上次安装结果尚未确认，请等待系统完成后检查应用版本")
+                    toast(UiStrings.update_install_pending)
                     return@launch
                 }
                 if (!hasPrivilegedInstallCapability()) {
@@ -413,20 +475,20 @@ class UpdateStatus(val scope: CoroutineScope) {
                     is PrivilegedInstallResult.Failed -> {
                         if (result.canUseSystemInstaller && !updateInstallSessions.hasPendingInstallations) {
                             verifyUpdatePackage(file, version.versionCode, version.versionName)
-                            toast("特权安装未完成，已改用系统安装")
+                            toast(UiStrings.update_install_fallback)
                             withContext(Dispatchers.Main) { installApk(file) }
                             downloadStatusFlow.value = null
                         } else {
                             LogUtils.d("privileged install result unresolved", result.message)
-                            toast(result.message)
+                            toast(UiStrings.update_install_pending)
                         }
                     }
                 }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                LogUtils.d("update installation stopped", error)
-                toast("安装已停止：" + (error.message ?: "未知错误"))
+                logUiError("update installation stopped", error)
+                toast(UiStrings.update_install_stopped(safeUiErrorMessage(error)))
             } finally {
                 installJob = null
             }

@@ -41,6 +41,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
+import li.gkd.app.R
 import li.gkd.app.data.settings.AiConfig
 import li.gkd.app.data.settings.AiModel
 import li.gkd.app.feature.settings.ai.AiProviderSelection
@@ -56,6 +57,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import top.yukonga.miuix.kmp.basic.Text
@@ -263,7 +265,8 @@ class MiuixPolishRenderTest {
         compose.onAllNodes(hasRole(Role.RadioButton) and hasClickAction(), useUnmergedTree = true)
             .assertCountEquals(1)
         compose.onAllNodes(hasClickAction(), useUnmergedTree = true).assertCountEquals(2)
-        compose.onNodeWithContentDescription("编辑").assertIsDisplayed().assertHasClickAction()
+        val editLabel = RuntimeEnvironment.getApplication().getString(R.string.action_edit)
+        compose.onNodeWithContentDescription(editLabel).assertIsDisplayed().assertHasClickAction()
             .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
             .performTouchInput { click() }
         row.assertIsNotSelected()

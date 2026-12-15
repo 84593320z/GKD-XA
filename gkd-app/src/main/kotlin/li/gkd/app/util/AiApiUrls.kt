@@ -1,6 +1,7 @@
 package li.gkd.app.util
 
 import li.gkd.app.data.settings.AiConfig
+import li.gkd.app.text.UiStrings
 import li.gkd.app.data.settings.AiEndpointMode
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -138,10 +139,10 @@ private fun anthropicProtocolHint(url: String, protocol: String): String? {
     val host = apiHostOf(url)
     val preset = findProviderPreset(host) ?: return null
     val anthropicPath = preset.anthropicPath
-        ?: return "${preset.host} 没有 Anthropic 兼容端点，请把协议切换为 openai"
+        ?: return UiStrings.ai_provider_no_anthropic_endpoint(preset.host)
     if (anthropicPath == preset.openAiPath) return null
     if (url.substringAfter("://").contains(preset.openAiPath)) {
-        return "该地址是 OpenAI 兼容路径，Anthropic 协议应填 https://${preset.host}$anthropicPath"
+        return UiStrings.ai_provider_anthropic_url_hint("https://${preset.host}$anthropicPath")
     }
     return null
 }
@@ -242,7 +243,7 @@ private fun anthropicProtocolHint(url: String, protocol: String): String? {
         resolveEndpoint(config.apiUrl, config.protocol, config.endpointMode)
 
     /** Plaintext requests are allowed only to literal loopback/private hosts. */
-    const val PUBLIC_HTTP_HINT = "公网 AI 地址必须使用 HTTPS；HTTP 仅允许本机或私有地址"
+    val PUBLIC_HTTP_HINT: String get() = UiStrings.ai_provider_api_https_required
 
     fun isPublicHttpUrl(apiUrl: String): Boolean {
         val normalized = fixApiUrl(apiUrl, "openai")
@@ -266,26 +267,26 @@ private fun anthropicProtocolHint(url: String, protocol: String): String? {
         val azure = isAzureApiHost(apiHostOf(url))
         val key = config.apiKey
         return when {
-            raw.isEmpty() -> "请填写 API 地址"
-            url.isEmpty() || !url.startsWith("http") -> "API 地址无效，请检查域名和端口"
+            raw.isEmpty() -> UiStrings.ai_provider_api_url_required
+            url.isEmpty() || !url.startsWith("http") -> UiStrings.ai_provider_api_url_invalid
             isPublicHttpUrl(url) -> PUBLIC_HTTP_HINT
             // Azure 的路径是 /openai/deployments/<部署名>/chat/completions?api-version=...
             azure && (!endpointPath.contains("/openai/deployments/") ||
                 !endpointPath.endsWith("/chat/completions")) ->
-                "Azure OpenAI 地址需为 https://<资源名>.openai.azure.com/openai/deployments/<部署名>/chat/completions"
+                UiStrings.ai_provider_azure_path_required
             azure && !endpoint.contains("api-version=") ->
-                "Azure OpenAI 地址需带 ?api-version=2024-xx-xx"
+                UiStrings.ai_provider_azure_version_required
             endpointPath.endsWith("/responses") && config.endpointMode != AiEndpointMode.RESPONSES ->
-                "该地址是 /responses 端点，请把端点模式切换为 Responses API"
+                UiStrings.ai_provider_use_responses_mode
             apiHostOf(url).endsWith("bigmodel.cn") && url.contains("/api/paas/v3") ->
-                "智谱 OpenAI 兼容接口是 /api/paas/v4，/v3 是旧版非兼容接口"
+                UiStrings.ai_provider_zhipu_path_required
             config.protocol != PROTOCOL_ANTHROPIC && url.contains("/anthropic", ignoreCase = true) ->
-                "该地址是 Anthropic 兼容端点，请把协议切换为 anthropic"
+                UiStrings.ai_provider_use_anthropic_protocol
             protocolHint != null -> protocolHint
             config.protocol == PROTOCOL_ANTHROPIC && endpointPath.endsWith("/chat/completions") ->
-                "该地址是 OpenAI 兼容端点，请把协议切换为 openai"
-            key.contains(' ') -> "API Key 中含空格，绝大多数服务方 Key 不含空格"
-            requireModel && config.model.isBlank() -> "模型名称为空"
+                UiStrings.ai_provider_use_openai_protocol
+            key.contains(' ') -> UiStrings.ai_provider_api_key_has_spaces
+            requireModel && config.model.isBlank() -> UiStrings.ai_provider_model_required
             else -> null
         }
     }

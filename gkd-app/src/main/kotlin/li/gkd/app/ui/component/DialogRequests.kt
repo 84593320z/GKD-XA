@@ -19,10 +19,6 @@ import li.gkd.app.text.UiStrings
 import li.gkd.app.util.TimeUtils.throttle
 import kotlin.coroutines.resume
 
-private const val DEFAULT_MESSAGE_CONFIRM_TEXT = UiStrings.action_understood
-private const val DEFAULT_CONFIRM_TEXT = UiStrings.action_ok
-private const val DEFAULT_DISMISS_TEXT = UiStrings.action_cancel
-
 data class DialogRequest(
     val title: String,
     val text: AnnotatedString,
@@ -42,7 +38,7 @@ class DialogRequests {
     suspend fun showMessage(
         title: String,
         text: String,
-        confirmText: String = DEFAULT_MESSAGE_CONFIRM_TEXT,
+        confirmText: String = UiStrings.action_understood,
     ) = showMessage(
         title = title,
         text = AnnotatedString(text),
@@ -52,7 +48,7 @@ class DialogRequests {
     suspend fun showMessage(
         title: String,
         text: AnnotatedString,
-        confirmText: String = DEFAULT_MESSAGE_CONFIRM_TEXT,
+        confirmText: String = UiStrings.action_understood,
     ) {
         request(
             DialogRequest(
@@ -69,8 +65,8 @@ class DialogRequests {
     suspend fun confirm(
         title: String,
         text: String,
-        confirmText: String = DEFAULT_CONFIRM_TEXT,
-        dismissText: String = DEFAULT_DISMISS_TEXT,
+        confirmText: String = UiStrings.action_ok,
+        dismissText: String = UiStrings.action_cancel,
         dismissOnRequest: Boolean = false,
         error: Boolean = false,
     ): Boolean = confirm(
@@ -85,8 +81,8 @@ class DialogRequests {
     suspend fun confirm(
         title: String,
         text: AnnotatedString,
-        confirmText: String = DEFAULT_CONFIRM_TEXT,
-        dismissText: String = DEFAULT_DISMISS_TEXT,
+        confirmText: String = UiStrings.action_ok,
+        dismissText: String = UiStrings.action_cancel,
         dismissOnRequest: Boolean = false,
         error: Boolean = false,
     ): Boolean = request(

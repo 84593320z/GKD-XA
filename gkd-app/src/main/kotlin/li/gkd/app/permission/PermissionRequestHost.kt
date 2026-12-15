@@ -7,9 +7,18 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import com.hjq.permissions.OnPermissionDescription
 import com.hjq.permissions.XXPermissions
+import com.hjq.permissions.permission.PermissionLists
 import com.hjq.permissions.permission.base.IPermission
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import li.gkd.app.util.AndroidTarget
+
+internal fun permissionRequestGroup(permission: IPermission, scopedStorage: Boolean): List<IPermission> =
+    if (!scopedStorage && permission.permissionName == AndroidPermissions.WRITE_EXTERNAL_STORAGE) {
+        listOf(PermissionLists.getReadExternalStoragePermission(), permission)
+    } else {
+        listOf(permission)
+    }
 
 class PermissionRequestHost(
     private val activity: ComponentActivity,
@@ -75,7 +84,8 @@ class PermissionRequestHost(
         coordinator: PermissionRequestCoordinator,
         command: PermissionHostCommands.Command.RequestPermission,
     ) {
-        if (XXPermissions.isGrantedPermission(activity, command.permission)) {
+        val permissions = permissionRequestGroup(command.permission, AndroidTarget.Q)
+        if (XXPermissions.isGrantedPermissions(activity, permissions)) {
             commands.complete(command.id)
             return
         }
@@ -86,7 +96,7 @@ class PermissionRequestHost(
         runCatching {
             XXPermissions.with(activity)
                 .unchecked()
-                .permission(command.permission)
+                .permissions(permissions)
                 .description(description)
                 .request { _, _ ->
                     commands.complete(command.id)

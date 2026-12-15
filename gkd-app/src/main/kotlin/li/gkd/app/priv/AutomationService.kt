@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import li.gkd.app.text.UiStrings
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.a11y.A11yCommonImpl
 import li.gkd.app.a11y.A11yRuleEngine
 import li.gkd.app.a11y.A11yRuntime
@@ -137,10 +138,9 @@ class AutomationService private constructor(
         }
 
         fun showOccupiedWarning(silent: Boolean = false) {
+            if (silent) return
             toast(UiStrings.automation_service_occupied)
-            if (!silent) {
-                uiAutomationOccupiedFlow.value = true
-            }
+            uiAutomationOccupiedFlow.value = true
         }
 
         fun dismissOccupiedWarning() {
@@ -149,7 +149,7 @@ class AutomationService private constructor(
 
         fun tryConnect(silent: Boolean = false) {
             if (CrashRecovery.isRecoveryBlocked) {
-                if (!silent) toast("自动运行已因连续崩溃暂停，请在主界面手动恢复")
+                if (!silent) toast(UiStrings.automation_crash_paused)
                 return
             }
             synchronized(connectLock) {
@@ -166,7 +166,7 @@ class AutomationService private constructor(
                         return@synchronized
                     }
                 } catch (e: Exception) {
-                    toast(UiStrings.automation_state_check_failed(e.message))
+                    if (!silent) toast(UiStrings.automation_state_check_failed(safeUiErrorMessage(e)))
                     LogUtils.d("detect automation state failed", e)
                     return@synchronized
                 }
@@ -182,14 +182,14 @@ class AutomationService private constructor(
                         } else {
                             updateEnableAutomator(true)
                             instance.announced = true
-                            toast(UiStrings.automation_started)
+                            if (!silent) toast(UiStrings.automation_started)
                             true
                         }
                     }
                     if (!promoted) instance.shutdown(true)
                 } catch (e: Exception) {
                     instance.shutdown(true)
-                    toast(UiStrings.automation_start_failed(e.message))
+                    if (!silent) toast(UiStrings.automation_start_failed(safeUiErrorMessage(e)))
                     LogUtils.d(e)
                 }
             }

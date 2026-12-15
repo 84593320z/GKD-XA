@@ -60,6 +60,8 @@ import li.gkd.app.ui.component.GkCheckbox
 import li.gkd.app.ui.component.GkIconButton
 import li.gkd.app.ui.component.GkIcons
 import li.gkd.app.ui.component.GkPageScaffold
+import li.gkd.app.ui.share.logUiError
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.ui.style.itemHorizontalPadding
 import li.gkd.app.util.AiRuleGenerator
 import li.gkd.app.util.json
@@ -90,7 +92,7 @@ private fun NodeInfo.displayLabel(): String =
         ?: attr.vid?.takeIf { it.isNotBlank() }
         ?: attr.id?.takeIf { it.isNotBlank() }
         ?: attr.name?.takeIf { it.isNotBlank() }
-        ?: "节点 $id"
+        ?: UiStrings.snapshot_nodes_fallback_label(id)
 
 /**
  * 快照节点查看/圈选页（上游 kit 61e69d5 的节点查看 + plus 8ae43e3 的组件圈选在 XA 的合并落地）：
@@ -125,7 +127,8 @@ fun SnapshotNodesPage(route: SnapshotNodesRoute) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                NodesUiState(loaded = true, error = e.message ?: e.toString())
+                logUiError("load snapshot nodes", e)
+                NodesUiState(loaded = true, error = safeUiErrorMessage(e, UiStrings.file_load_failed_or_missing))
             }
         }
     }
@@ -196,7 +199,7 @@ fun SnapshotNodesPage(route: SnapshotNodesRoute) {
                                 color = MiuixTheme.colorScheme.error,
                             )
                             Text(
-                                text = "仍可在列表中选择组件，或保留完整节点树生成规则。",
+                                text = UiStrings.snapshot_nodes_no_preview_hint,
                                 style = MiuixTheme.textStyles.body2,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             )
@@ -285,7 +288,7 @@ fun SnapshotNodesPage(route: SnapshotNodesRoute) {
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )
                         Text(
-                            text = "已选 ${selectedIds.size} 个组件",
+                            text = UiStrings.snapshot_nodes_selected_count(selectedIds.size),
                             style = MiuixTheme.textStyles.body2,
                             modifier = Modifier.padding(horizontal = itemHorizontalPadding, vertical = 4.dp),
                         )
@@ -313,8 +316,11 @@ fun SnapshotNodesPage(route: SnapshotNodesRoute) {
                                 enabled = selectedIds.isNotEmpty() || includeAllNodes,
                             ) {
                                 Text(
-                                    text = if (includeAllNodes && selectedIds.isEmpty()) "用完整节点树生成规则"
-                                        else UiStrings.snapshot_nodes_generate,
+                                    text = if (includeAllNodes && selectedIds.isEmpty()) {
+                                        UiStrings.snapshot_nodes_generate_full_tree
+                                    } else {
+                                        UiStrings.snapshot_nodes_generate
+                                    },
                                 )
                             }
                         }
@@ -326,7 +332,7 @@ fun SnapshotNodesPage(route: SnapshotNodesRoute) {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             GkCheckbox(checked = includeAllNodes)
-                            Text("保留完整节点树", style = MiuixTheme.textStyles.footnote1)
+                            Text(UiStrings.snapshot_nodes_keep_full_tree, style = MiuixTheme.textStyles.footnote1)
                         }
                     }
                 }
@@ -366,7 +372,7 @@ fun SnapshotNodesPage(route: SnapshotNodesRoute) {
                             )
                             Text(
                                 text = "[${node.attr.left},${node.attr.top}][${node.attr.right},${node.attr.bottom}]" +
-                                    if (node.attr.clickable) " · 可点击" else "",
+                                    if (node.attr.clickable) UiStrings.snapshot_nodes_clickable_suffix else "",
                                 style = MiuixTheme.textStyles.footnote1,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 maxLines = 1,

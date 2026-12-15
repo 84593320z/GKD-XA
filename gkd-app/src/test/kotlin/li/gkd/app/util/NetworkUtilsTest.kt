@@ -6,6 +6,16 @@ import org.junit.Test
 
 class NetworkUtilsTest {
     @Test
+    fun isLocalNetworkUrlRejectsNumericIpv4Shorthand() {
+        listOf(
+            "http://134744072/subscription.json",
+            "http://0x08080808/subscription.json",
+        ).forEach { url ->
+            assertFalse(url, NetworkUtils.isLocalNetworkUrl(url))
+        }
+    }
+
+    @Test
     fun isLocalNetworkUrlRecognizesLocalHosts() {
         listOf(
             "http://localhost/subscription.json",

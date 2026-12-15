@@ -3,6 +3,7 @@ package li.gkd.app.util
 import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.client.plugins.ResponseException
 import io.ktor.utils.io.ClosedByteChannelException
+import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketException
@@ -10,23 +11,35 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
 
-/**
- * 只归纳传输层失败（对齐上游 70f89350 的 networkFailureSummary）：这类失败打全栈没有
- * 信息量，一行摘要足够排障；未知失败只记录异常类型，避免输出请求 URL 或其他敏感信息。
- */
-fun networkFailureSummary(error: Throwable): String? =
+internal class DownloadHttpStatusException(val status: Int) : IOException("HTTP $status")
+
+/** Retain only the failure kind and safe diagnostic fields, never the request or its cause. */
+internal sealed class NetworkFailure(val summary: String) {
+    class Http(val status: Int) : NetworkFailure("HTTP $status")
+    data object Timeout : NetworkFailure("network timeout")
+    data object Dns : NetworkFailure("DNS resolution failed")
+    data object Unavailable : NetworkFailure("connection unavailable")
+    data object Socket : NetworkFailure("socket connection failed")
+    class Tls(type: String) : NetworkFailure("TLS $type")
+    data object Closed : NetworkFailure("connection closed")
+}
+
+internal fun networkFailure(error: Throwable): NetworkFailure? =
     when (error) {
-        is ResponseException -> "HTTP ${error.response.status.value}"
+        is ResponseException -> NetworkFailure.Http(error.response.status.value)
+        is DownloadHttpStatusException -> NetworkFailure.Http(error.status)
         is HttpRequestTimeoutException,
-        is SocketTimeoutException -> "network timeout"
-        is UnknownHostException -> "DNS resolution failed"
+        is SocketTimeoutException -> NetworkFailure.Timeout
+        is UnknownHostException -> NetworkFailure.Dns
         is ConnectException,
-        is NoRouteToHostException -> "connection unavailable"
-        is SocketException -> "socket connection failed"
-        is SSLException -> "TLS ${error.javaClass.simpleName}"
-        is ClosedByteChannelException -> "connection closed"
+        is NoRouteToHostException -> NetworkFailure.Unavailable
+        is SocketException -> NetworkFailure.Socket
+        is SSLException -> NetworkFailure.Tls(error.javaClass.simpleName)
+        is ClosedByteChannelException -> NetworkFailure.Closed
         else -> null
     }
+
+fun networkFailureSummary(error: Throwable): String? = networkFailure(error)?.summary
 
 /** 记录安全的传输摘要或异常类型；不要将任意异常消息/堆栈写入日志。 */
 fun logNetworkFailure(operation: String, error: Exception) {

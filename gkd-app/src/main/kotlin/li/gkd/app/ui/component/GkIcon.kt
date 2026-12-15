@@ -2,18 +2,7 @@ package li.gkd.app.ui.component
 
 import li.gkd.app.text.UiStrings
 import androidx.compose.animation.core.tween
-import androidx.compose.material.icons.Icons
 import li.songe.morph.compose.AnimatedMorphIcon
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
-import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.outlined.AutoMode
-import androidx.compose.material.icons.outlined.DarkMode
-import androidx.compose.material.icons.outlined.LightMode
-import androidx.compose.material.icons.outlined.Notifications
-import androidx.compose.material.icons.outlined.BrightnessAuto
-import androidx.compose.material.icons.outlined.ToggleOff
-import androidx.compose.material.icons.outlined.ToggleOn
-import androidx.compose.material.icons.outlined.VerifiedUser
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Add
 import top.yukonga.miuix.kmp.icon.extended.Back
@@ -176,7 +165,7 @@ fun getIconDefaultDesc(imageVector: ImageVector): String? = when (imageVector) {
     GkIcons.Close -> UiStrings.action_close
     GkIcons.ArrowBack -> UiStrings.action_back
     GkIcons.HelpOutline -> UiStrings.help_title
-    GkIcons.ToggleOff -> UiStrings.action_close
+    GkIcons.ToggleOff -> UiStrings.action_turn_off
     GkIcons.ToggleOn -> UiStrings.action_turn_on
     GkIcons.History -> UiStrings.history_title
     GkIcons.Sort -> UiStrings.sort_filter
@@ -216,7 +205,7 @@ object GkIcons {
     val Share get() = MiuixIcons.Regular.Share
     val Delete get() = MiuixIcons.Regular.Delete
     val Close get() = MiuixIcons.Basic.Close
-    val OpenInNew get() = Icons.AutoMirrored.Outlined.OpenInNew
+    val OpenInNew get() = li.gkd.app.ui.icon.OpenInNew
     val Settings get() = MiuixIcons.Regular.Settings
     val Home get() = MiuixIcons.Regular.Home
     val FormatListBulleted get() = MiuixIcons.Regular.ListView
@@ -226,8 +215,8 @@ object GkIcons {
     val Flowchart get() = li.gkd.app.ui.icon.Flowchart
     val Visibility get() = MiuixIcons.Regular.Show
     val VisibilityOff get() = MiuixIcons.Regular.Hide
-    val ToggleOff get() = Icons.Outlined.ToggleOff
-    val ToggleOn get() = Icons.Outlined.ToggleOn
+    val ToggleOff get() = li.gkd.app.ui.icon.ToggleOff
+    val ToggleOn get() = li.gkd.app.ui.icon.ToggleOn
     val HelpOutline get() = MiuixIcons.Regular.Help
     val ArrowForward get() = MiuixIcons.Regular.Forward
     val Image get() = MiuixIcons.Regular.Image
@@ -235,17 +224,17 @@ object GkIcons {
     val WarningAmber get() = MiuixIcons.Regular.Report
     val RocketLaunch get() = MiuixIcons.Regular.Promotions
     val CenterFocusWeak get() = MiuixIcons.Regular.Scan
-    val AutoMode get() = Icons.Outlined.AutoMode
-    val BrightnessAuto get() = Icons.Outlined.BrightnessAuto
-    val LightMode get() = Icons.Outlined.LightMode
-    val DarkMode get() = Icons.Outlined.DarkMode
-    val VerifiedUser get() = Icons.Outlined.VerifiedUser
+    val AutoMode get() = li.gkd.app.ui.icon.AutoMode
+    val BrightnessAuto get() = li.gkd.app.ui.icon.BrightnessAuto
+    val LightMode get() = li.gkd.app.ui.icon.LightMode
+    val DarkMode get() = li.gkd.app.ui.icon.DarkMode
+    val VerifiedUser get() = li.gkd.app.ui.icon.VerifiedUser
     val Autorenew get() = MiuixIcons.Regular.Refresh
     val UnfoldMore get() = MiuixIcons.Basic.ArrowUpDown
     val ExpandLess get() = MiuixIcons.Regular.ExpandLess
     val ExpandMore get() = MiuixIcons.Regular.ExpandMore
-    val Memory get() = Icons.Default.Memory
-    val Notifications get() = Icons.Outlined.Notifications
+    val Memory get() = li.gkd.app.ui.icon.Memory
+    val Notifications get() = li.gkd.app.ui.icon.Notifications
     val Layers get() = MiuixIcons.Regular.Layers
     val Lock get() = MiuixIcons.Regular.Lock
     val Title get() = MiuixIcons.Regular.Rename

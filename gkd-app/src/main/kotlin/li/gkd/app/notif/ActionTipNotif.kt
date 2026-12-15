@@ -5,22 +5,27 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.net.toUri
 import li.gkd.app.META
 import li.gkd.app.MainActivity
+
 import li.gkd.app.R
 import li.gkd.app.app
 import li.gkd.app.permission.PermissionStates
+import li.gkd.app.text.UiStrings
 import li.gkd.app.util.LogUtils
+import li.gkd.app.util.ToastUtils
 import li.gkd.app.util.componentName
 import org.json.JSONObject
 
@@ -37,6 +42,9 @@ import org.json.JSONObject
  */
 object ActionTipNotif {
     const val ID = 200
+    private const val CHANNEL_SETTINGS_REQUEST_CODE = ID + 1
+    private val channelSettingsActionTitle get() = UiStrings.action_tip_channel_settings
+    private const val BLOCKED_CHANNEL_GUIDANCE_INTERVAL_MS = 30_000L
     const val DEFAULT_DURATION_SEC = 8
     const val MIN_DURATION_SEC = 2
     const val MAX_DURATION_SEC = 120
@@ -50,6 +58,7 @@ object ActionTipNotif {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var cancelRunnable: Runnable? = null
+    private var lastBlockedChannelGuidanceAtMs: Long? = null
 
     /** ColorOS / AOSP：framework 是否具备 Live Update 构建能力（与 SDK_INT 解耦） */
     private val liveUpdateBuildSupport: Boolean by lazy {
@@ -100,15 +109,18 @@ object ActionTipNotif {
 
     fun show(text: CharSequence, autoDismissMs: Long = DEFAULT_DURATION_SEC * 1000L): PostResult {
         if (!PermissionStates.notification.updateAndGet()) {
-            return PostResult(posted = false, message = "未授予通知权限")
+            return PostResult(posted = false, message = UiStrings.notification_permission_denied)
         }
-        ensureActionChannel()
+        val channelImportanceLow = ensureActionChannel()
+        val channelImportance = NotificationManagerCompat.from(app)
+            .getNotificationChannel(AppNotificationChannel.Action.id)?.importance
+        val channelBlocked = channelImportance == NotificationManager.IMPORTANCE_NONE
         val content = text.toString().ifBlank { META.appName }
         val dismissMs = autoDismissMs.coerceIn(
             MIN_DURATION_SEC * 1000L,
             MAX_DURATION_SEC * 1000L,
         )
-        val notification = buildNotification(content, dismissMs)
+        val notification = buildNotification(content, dismissMs, channelImportanceLow && !channelBlocked)
         val canPromote = safeCanPostPromoted()
         val promotable = safeHasPromotable(notification)
         val focusProtocol = readFocusProtocolVersion()
@@ -117,34 +129,43 @@ object ActionTipNotif {
         LogUtils.d(
             "ActionTipNotif liveBuild=$liveUpdateBuildSupport " +
                 "canPostPromoted=$canPromote promotable=$promotable " +
-                "focusProtocol=$focusProtocol canShowFocus=$canShowFocus",
+                "focusProtocol=$focusProtocol canShowFocus=$canShowFocus " +
+                "channelImportanceLow=$channelImportanceLow",
         )
         @SuppressLint("MissingPermission")
         NotificationManagerCompat.from(app).notify(ID, notification)
         scheduleCancel(dismissMs)
+        if (channelBlocked) showBlockedChannelGuidance()
 
         val parts = mutableListOf<String>()
+        if (channelImportanceLow) {
+            parts += UiStrings.action_tip_channel_importance_low(AppNotificationChannel.Action.displayName)
+            parts += if (channelBlocked) {
+                UiStrings.action_tip_channel_blocked_guide(AppNotificationChannel.Action.displayName, META.appName)
+            } else {
+                UiStrings.action_tip_channel_settings_hint(channelSettingsActionTitle)
+            }
+        }
         when {
             liveUpdateBuildSupport && canPromote == false ->
-                parts += "未开「实时更新/流体云」权限"
+                parts += UiStrings.action_tip_live_unavailable_permission
             liveUpdateBuildSupport && (canPromote == true || promotable != false) ->
-                parts += "已请求流体云/Live Update"
+                parts += UiStrings.action_tip_live_requested
             liveUpdateBuildSupport ->
-                parts += "已发 Live Update 通知"
+                parts += UiStrings.action_tip_live_posted
             else ->
-                parts += "本机无完整 Live Update API"
+                parts += UiStrings.action_tip_live_api_unavailable
         }
         if (hyperOs) {
-            parts += "已附超级岛参数(protocol=$focusProtocol" +
-                (canShowFocus?.let { ",focus=$it" } ?: "") + ")"
+            parts += UiStrings.action_tip_island_protocol(focusProtocol, canShowFocus?.let { ",focus=$it" }.orEmpty())
         } else {
-            parts += "已附超级岛参数(非 HyperOS 会被忽略)"
+            parts += UiStrings.action_tip_island_unsupported
         }
         return PostResult(
             posted = true,
             canPostPromoted = canPromote,
             hasPromotableCharacteristics = promotable,
-            message = parts.joinToString("；"),
+            message = parts.joinToString(UiStrings.message_separator),
         )
     }
 
@@ -213,26 +234,49 @@ object ActionTipNotif {
         mainHandler.postDelayed(r, delayMs)
     }
 
-    private fun ensureActionChannel() {
-        val nm = NotificationManagerCompat.from(app)
-        val existing = nm.getNotificationChannel(AppNotificationChannel.Action.id)
-        if (existing != null && existing.importance < NotificationManager.IMPORTANCE_DEFAULT) {
-            nm.deleteNotificationChannel(AppNotificationChannel.Action.id)
+    /** @return 渠道重要性是否已被调低到 DEFAULT 以下，见 [ensureChannelKeepingUserSettings] */
+    private fun ensureActionChannel(): Boolean =
+        NotificationManagerCompat.from(app).ensureChannelKeepingUserSettings(
+            NotificationChannel(
+                AppNotificationChannel.Action.id,
+                AppNotificationChannel.Action.displayName,
+                AppNotificationChannel.Action.importance,
+            ).apply {
+                description = AppNotificationChannel.Action.description
+            },
+        )
+
+    internal fun actionChannelSettingsIntent(context: Context): Intent =
+        Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            putExtra(Settings.EXTRA_CHANNEL_ID, AppNotificationChannel.Action.id)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        if (nm.getNotificationChannel(AppNotificationChannel.Action.id) == null) {
-            nm.createNotificationChannel(
-                NotificationChannel(
-                    AppNotificationChannel.Action.id,
-                    AppNotificationChannel.Action.displayName,
-                    AppNotificationChannel.Action.importance,
-                ).apply {
-                    description = AppNotificationChannel.Action.description
-                },
-            )
-        }
+
+    private fun createChannelSettingsPendingIntent(): PendingIntent = PendingIntent.getActivity(
+        app,
+        CHANNEL_SETTINGS_REQUEST_CODE,
+        actionChannelSettingsIntent(app),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    private fun showBlockedChannelGuidance() {
+
+        val now = SystemClock.elapsedRealtime()
+        val lastShownAt = lastBlockedChannelGuidanceAtMs
+        if (lastShownAt != null && now - lastShownAt < BLOCKED_CHANNEL_GUIDANCE_INTERVAL_MS) return
+        lastBlockedChannelGuidanceAtMs = now
+        ToastUtils.toast(
+            UiStrings.action_tip_channel_blocked_guide(AppNotificationChannel.Action.displayName, META.appName),
+            forced = true,
+        )
     }
 
-    private fun buildNotification(text: String, dismissMs: Long): Notification {
+    private fun buildNotification(
+        text: String,
+        dismissMs: Long,
+        showChannelSettingsAction: Boolean,
+    ): Notification {
         val contentIntent = PendingIntent.getActivity(
             app,
             ID,
@@ -242,7 +286,9 @@ object ActionTipNotif {
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val chipText = text.take(6).ifBlank { "触发" }
+        val settingsPendingIntent =
+            if (showChannelSettingsAction) createChannelSettingsPendingIntent() else null
+        val chipText = text.take(6).ifBlank { UiStrings.action_tip_short }
         val durationSec = (dismissMs / 1000L).toInt().coerceAtLeast(MIN_DURATION_SEC)
         // 优先走 Live Update（ColorOS 流体云）；失败则降级为普通 ongoing
         val notification = if (liveUpdateBuildSupport) {
@@ -254,6 +300,14 @@ object ActionTipNotif {
             }
         } else {
             buildBaseOngoing(text, contentIntent)
+        }
+        if (settingsPendingIntent != null) {
+            val channelSettingsAction = Notification.Action.Builder(
+                Icon.createWithResource(app, R.drawable.ic_status),
+                channelSettingsActionTitle,
+                settingsPendingIntent,
+            ).build()
+            notification.actions = (notification.actions ?: emptyArray()) + channelSettingsAction
         }
         // 始终附加 HyperOS 超级岛 extras（ColorOS 忽略未知字段）
         attachHyperOsIslandExtras(notification, text, chipText, durationSec)
@@ -272,7 +326,7 @@ object ActionTipNotif {
             .setSmallIcon(R.drawable.ic_status)
             .setContentTitle(META.appName)
             .setContentText(text)
-            .setSubText("触发提示")
+            .setSubText(UiStrings.action_toast)
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -367,7 +421,7 @@ object ActionTipNotif {
         durationSec: Int,
     ) {
         try {
-            val shortTitle = chipText.take(4).ifBlank { "触发" }
+            val shortTitle = chipText.take(4).ifBlank { UiStrings.action_tip_short }
             val shortContent = text.take(4).ifBlank { shortTitle }
             val timeoutMin = maxOf(1, (durationSec + 59) / 60)
             val textInfo = JSONObject()
@@ -447,7 +501,7 @@ object ActionTipNotif {
 
     /** HyperOS：是否允许展示焦点通知 / 超级岛 */
     private fun readCanShowFocus(): Boolean? = try {
-        val uri = Uri.parse("content://miui.statusbar.notification.public")
+        val uri = "content://miui.statusbar.notification.public".toUri()
         val extras = Bundle().apply { putString("package", app.packageName) }
         val bundle = app.contentResolver.call(uri, "canShowFocus", null, extras)
         bundle?.getBoolean("canShowFocus", false)

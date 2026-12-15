@@ -10,8 +10,11 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.google.android.accessibility.selecttospeak.SelectToSpeakService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,6 +25,7 @@ import li.gkd.app.app
 import li.gkd.app.appRuntimeReady
 import li.gkd.app.priv.CrashRecovery
 import li.gkd.app.text.UiStrings
+import li.gkd.app.a11y.A11yBlockingCalls
 import li.gkd.app.a11y.A11yCommonImpl
 import li.gkd.app.a11y.A11yRuleEngine
 import li.gkd.app.a11y.A11yRuntime
@@ -41,6 +45,8 @@ import li.gkd.app.util.ToastUtils.toast
 import kotlin.coroutines.resume
 
 internal enum class A11yServiceConnectionState { Disconnected, Created, Connected }
+
+private val a11yDestroyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 internal class A11yServiceConnectionStateFlow {
     private val mutableState = MutableStateFlow(A11yServiceConnectionState.Disconnected)
@@ -186,13 +192,17 @@ abstract class A11yService : AccessibilityService(), A11yCommonImpl {
                 toast(UiStrings.a11y_stopped)
                 if (A11yRuntime.service == null) updateEnableAutomator(false)
             }
-            A11yState.withTopActivityLock {
-                privilegeContextFlow.value?.run {
-                    topCpn()?.let { cpn ->
+            a11yDestroyScope.launch {
+                val cpn = A11yBlockingCalls.foreground.run(100) {
+                    privilegeContextFlow.value?.topCpn()
+                } ?: return@launch
+                if (A11yRuntime.service != null) return@launch
+                A11yState.withTopActivityLock {
+                    if (A11yRuntime.service == null &&
+                        !currentTopActivity.sameAs(cpn.packageName, cpn.className)
+                    ) {
                         // com.android.systemui
-                        if (!currentTopActivity.sameAs(cpn.packageName, cpn.className)) {
-                            updateTopActivity(cpn.packageName, cpn.className)
-                        }
+                        updateTopActivity(cpn.packageName, cpn.className)
                     }
                 }
             }

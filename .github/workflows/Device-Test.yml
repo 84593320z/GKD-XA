@@ -1,0 +1,151 @@
+name: Device-Test
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+concurrency:
+  group: device-${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  android-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [api26, latest]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: zulu
+          java-version: '21'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          # CLI 23.0 understands dotted API levels; older avdmanager can write android-0.
+          cmdline-tools-version: '16111833'
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+          packages: 'platform-tools platforms;android-37.0 platforms;android-37.2 build-tools;37.0.0 emulator'
+      - uses: gradle/actions/setup-gradle@4c125117fe7c5aed11272ec4213f602f012f89f2 # v5
+      - name: Select and install emulator image
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          sdkmanager --list --channel=0 > "$RUNNER_TEMP/sdk-catalog"
+          if [[ "$TARGET" == api26 ]]; then
+            image='system-images;android-26;google_apis;x86_64'
+          else
+            # SDK tools print either semicolon package IDs or slash-separated paths.
+            image=$(awk '{gsub("/", ";", $1); print $1}' "$RUNNER_TEMP/sdk-catalog" |
+              grep -E '^system-images;android-[0-9]+(\.[0-9]+)?;google_apis(_ps16k)?;x86_64$' |
+              sort -t ';' -k2,2V -k3,3r | tail -1)
+          fi
+          platform=$(cut -d ';' -f2 <<< "$image")
+          api=$(cut -d '-' -f2 <<< "$platform" | cut -d . -f1)
+          [[ "$TARGET" == api26 || "$api" -gt 26 ]]
+          echo "Image: $image" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "EXPECTED_API=$api" >> "$GITHUB_ENV"
+          sdkmanager "$image"
+      - name: Build both test APKs before starting the emulator
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :gkd-app:assembleGkdDebug :gkd-app:assembleGkdDebugAndroidTest \
+            --no-configuration-cache --stacktrace
+      - name: Create and boot emulator
+        env:
+          ANDROID_AVD_HOME: ${{ runner.temp }}/avd
+        run: |
+          set -euo pipefail
+          mkdir -p "$ANDROID_AVD_HOME"
+          avd_dir="$ANDROID_AVD_HOME/device-test.avd"
+          avdmanager create avd --force --name device-test --package "$IMAGE" --device pixel_2 --path "$avd_dir" <<< no
+          test -s "$avd_dir/config.ini"
+          emulator_options=(-gpu swiftshader_indirect)
+          # Match the tested, disposable 16 KiB AVD. Its overlay lasts for the whole job.
+          if (( EXPECTED_API > 26 )); then
+            sed -i '/^disk\.dataPartition\.size[[:space:]]*=/d' "$avd_dir/config.ini"
+            printf '\ndisk.dataPartition.size=10G\n' >> "$avd_dir/config.ini"
+            emulator_options+=(-read-only -no-cache -memory 4096 -cores 2)
+            # The guest crash buffer is lost on reboot. Preserve only system boot events.
+            emulator_options+=(-logcat '*:s init:w Watchdog:w SystemServer:e AndroidRuntime:e ShutdownThread:i RescueParty:w vold:e lmkd:w' -logcat-output "$RUNNER_TEMP/device-boot.log")
+          fi
+          # The CLI and the emulator may use different default AVD registries.
+          avd_ini="$ANDROID_AVD_HOME/device-test.ini"
+          platform=$(cut -d ';' -f2 <<< "$IMAGE")
+          if [[ ! -f "$avd_ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=%s\n' "$avd_dir" "$platform" > "$avd_ini"
+          fi
+          # A wrong target can crash SurfaceFlinger even after boot_completed=1.
+          grep -Fx "target=$platform" "$avd_ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx device-test
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          adb start-server
+          boot_failed() {
+            df -h "$avd_dir"
+            if [[ -f "$RUNNER_TEMP/device-boot.log" ]]; then
+              tail -n 500 "$RUNNER_TEMP/device-boot.log" > device-boot.log
+            fi
+            timeout 15 adb logcat -b crash -d -t 150 > device-crash.log || true
+          }
+          trap boot_failed ERR
+          df -h "$avd_dir"
+          "$ANDROID_HOME/emulator/emulator" -avd device-test -no-window -no-audio -no-boot-anim -no-snapshot "${emulator_options[@]}" > emulator.log 2>&1 &
+          timeout 180 adb wait-for-device
+          # First boot can report ready just before system_server restarts. Require
+          # the same responsive process for a full minute on the latest image.
+          timeout 360 bash -o pipefail -c '
+            last_pid= since=0
+            while :; do
+              if pid=$(adb shell pidof system_server) && [[ $pid =~ ^[0-9]+$ ]] &&
+                 adb shell getprop sys.boot_completed | grep -qx 1 &&
+                 adb shell am get-current-user | grep -Eq "^[0-9]+$" &&
+                 adb shell pm path android | grep -q "^package:"; then
+                if [[ $pid != "$last_pid" ]]; then
+                  last_pid=$pid
+                  since=$SECONDS
+                fi
+                if (( EXPECTED_API == 26 || SECONDS - since >= 60 )); then break; fi
+              else
+                last_pid=
+              fi
+              sleep 5
+            done'
+          adb shell df -h /data
+          actual_api=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
+          serial=$(adb get-serialno)
+          [[ "$serial" =~ ^emulator-[0-9]+$ ]]
+          echo "ANDROID_SERIAL=$serial" >> "$GITHUB_ENV"
+          echo "Booted $serial at API $actual_api from $IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$actual_api" = "$EXPECTED_API"
+      - name: Run device regressions
+        run: |
+          # Only collect crash diagnostics on failure, before the cold-start probe.
+          trap 'timeout 15 adb logcat -b crash -d -t 150 > device-crash.log || true' ERR
+          ./gradlew :gkd-app:connectedGkdDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true --no-configuration-cache --stacktrace
+          python3 scripts/verify_device_tests.py gkd-app/build/outputs/androidTest-results/connected
+          trap - ERR
+          if [[ "$EXPECTED_API" =~ ^2[678]$ ]]; then
+            bash scripts/check_legacy_downloads.sh
+          fi
+          bash scripts/check_cold_start.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: device-test-results-${{ matrix.target }}
+          path: |
+            **/build/outputs/androidTest-results/**
+            **/build/reports/androidTests/**
+            emulator.log
+            device-boot.log
+            device-crash.log
+          if-no-files-found: warn

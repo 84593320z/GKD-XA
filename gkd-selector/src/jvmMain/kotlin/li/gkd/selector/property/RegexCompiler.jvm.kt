@@ -10,5 +10,7 @@ internal actual fun String.compilePlatformRegex(): RegexCompileResult {
                 .joinToString(": "),
         )
     }
-    return RegexCompileResult.Success { input -> regex.matches(input) }
+    return RegexCompileResult.Success { input ->
+        input.length <= MAX_REGEX_INPUT_LENGTH && regex.matches(input)
+    }
 }

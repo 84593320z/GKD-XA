@@ -1,3 +1,4 @@
+// GKD-XA modification: scope notification actions to one pairing attachment. See gkd-priv-ui/README.md.
 package priv.kit.ui.adb.pairing
 
 import android.app.Notification
@@ -9,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.widget.RemoteViews
 import androidx.annotation.StringRes
@@ -19,11 +21,17 @@ import priv.kit.ui.PrivilegeUi
 import priv.kit.ui.R
 import priv.kit.ui.asString
 import priv.kit.ui.privilegeUiText
+import java.util.UUID
 
 internal class PrivilegeAdbPairingNotificationFactory(
     private val context: Context,
     private val notificationSpec: PrivilegeAdbPairingNotificationSpec,
+    private val ownerId: String? = null,
 ) {
+    // Extras are not part of PendingIntent identity. A new URI prevents FLAG_UPDATE_CURRENT
+    // from retargeting old actions, including a previous attachment of the same owner.
+    val actionUri: Uri = Uri.fromParts("priv-kit-pairing", UUID.randomUUID().toString(), null)
+
     fun ensureNotificationChannel() {
         notificationManager.createNotificationChannel(
             NotificationChannel(
@@ -238,6 +246,8 @@ internal class PrivilegeAdbPairingNotificationFactory(
     private fun serviceIntent(action: String): Intent =
         Intent(context, PrivilegeAdbPairingService::class.java)
             .setAction(action)
+            .setData(actionUri)
+            .putExtra(PrivilegeAdbPairingIntentContract.EXTRA_NOTIFICATION_OWNER_ID, ownerId)
 
     private fun Notification.Builder.buildPersistent(): Notification =
         build().apply {

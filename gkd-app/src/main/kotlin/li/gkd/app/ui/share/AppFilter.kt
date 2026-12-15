@@ -2,11 +2,15 @@ package li.gkd.app.ui.share
 
 import li.gkd.app.core.state.Loadable
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import li.gkd.app.MainViewModel
 import li.gkd.app.data.AppInfo
@@ -21,10 +25,9 @@ import li.gkd.app.util.collator
 import li.gkd.db.ActionLog
 import li.gkd.db.Db
 
-class AppFilter(
+class AppFilter internal constructor(
     mutableSearchStrFlow: MutableStateFlow<String>,
-    val appListFlow: StateFlow<List<AppInfo>>,
-    val showAllAppFlow: StateFlow<Boolean>,
+    internal val filterStateFlow: StateFlow<AppFilterState<AppFilterResult>>,
 ) {
     val searchStrFlow: StateFlow<String>
         field = mutableSearchStrFlow
@@ -49,6 +52,18 @@ fun BaseViewModel.globalGroupAppOrderListState(
 ): StateFlow<Loadable<List<String>>> =
     actionLogDao.queryLatestUniqueAppIds(subsId, groupKey).stateLoadable()
 
+internal fun selectedAppOrderFlow(
+    sortTypeFlow: Flow<AppSortOption>,
+    appOrderListFlow: Flow<List<String>>,
+    appVisitOrderMapFlow: Flow<Map<String, Int>>,
+): Flow<Pair<List<String>, Map<String, Int>>> = sortTypeFlow.flatMapLatest { sortType ->
+    when (sortType) {
+        AppSortOption.ByActionTime -> appOrderListFlow.map { it to emptyMap<String, Int>() }
+        AppSortOption.ByUsedTime -> appVisitOrderMapFlow.map { emptyList<String>() to it }
+        AppSortOption.ByAppName -> flowOf(emptyList<String>() to emptyMap<String, Int>())
+    }
+}
+
 fun BaseViewModel.useAppFilter(
     mainVm: MainViewModel,
     appGroupType: (SettingsStore) -> Int,
@@ -63,44 +78,31 @@ fun BaseViewModel.useAppFilter(
     val resultFlow = combine(
         AppInfoRepository.visibleAppInfosFlow,
         storeFlow,
-        appOrderListState,
-        mainVm.appVisitOrderMapState,
         blockAppListFlow,
-    ) { visibleApps, settings, appOrderList, appVisitOrderMap, blockAppList ->
-        AppFilterInputs(
-            visibleApps = visibleApps,
-            settings = settings,
-            appOrderList = appOrderList.value.orEmpty(),
-            appVisitOrderMap = appVisitOrderMap.value.orEmpty(),
-            blockAppList = blockAppList,
+    ) { visibleApps, settings, blockAppList ->
+        Triple(visibleApps, settings, blockAppList)
+    }.flatMapLatest { (visibleApps, settings, blockAppList) ->
+        val orderFlow = selectedAppOrderFlow(
+            sortTypeFlow = flowOf(sortType(settings)),
+            appOrderListFlow = appOrderListState.map { it.value.orEmpty() },
+            appVisitOrderMapFlow = mainVm.appVisitOrderMapState.map { it.value.orEmpty() },
         )
-    }.combine(debounceSearchStrFlow) { inputs, searchStr ->
-        buildAppFilterResult(
-            inputs = inputs,
-            searchStr = searchStr,
-            appGroupType = appGroupType,
-            sortType = sortType,
-            showBlockApps = showBlockApps,
-        )
-    }.stateInit(
-        buildAppFilterResult(
-            inputs = AppFilterInputs(
-                visibleApps = AppInfoRepository.visibleAppInfosFlow.value,
-                settings = storeFlow.value,
-                appOrderList = appOrderListState.value.value.orEmpty(),
-                appVisitOrderMap = mainVm.appVisitOrderMapState.value.value.orEmpty(),
-                blockAppList = blockAppListFlow.value,
-            ),
-            searchStr = searchStrFlow.value,
-            appGroupType = appGroupType,
-            sortType = sortType,
-            showBlockApps = showBlockApps,
-        )
+        combine(orderFlow, debounceSearchStrFlow) { (appOrderList, appVisitOrderMap), searchStr ->
+            buildAppFilterResult(
+                inputs = AppFilterInputs(visibleApps, settings, appOrderList, appVisitOrderMap, blockAppList),
+                searchStr = searchStr,
+                appGroupType = appGroupType,
+                sortType = sortType,
+                showBlockApps = showBlockApps,
+            )
+        }
+    }.mapToAppFilterState().stateInit(
+        AppFilterState.Pending,
+        started = WhileUiSubscribed,
     )
     return AppFilter(
         mutableSearchStrFlow = searchStrFlow,
-        appListFlow = resultFlow.mapNew { it.apps },
-        showAllAppFlow = resultFlow.mapNew { it.showAllApps },
+        filterStateFlow = resultFlow,
     )
 }
 
@@ -112,7 +114,20 @@ private data class AppFilterInputs(
     val blockAppList: Set<String>,
 )
 
-private data class AppFilterResult(
+internal sealed interface AppFilterState<out T> {
+    data object Pending : AppFilterState<Nothing>
+    data class Ready<out T>(val value: T) : AppFilterState<T>
+}
+
+internal fun <T> AppFilterState<T>.readyOrNull(): T? = when (this) {
+    AppFilterState.Pending -> null
+    is AppFilterState.Ready -> value
+}
+
+internal fun <T> Flow<T>.mapToAppFilterState(): Flow<AppFilterState<T>> =
+    map<T, AppFilterState<T>> { AppFilterState.Ready(it) }.flowOn(Dispatchers.Default)
+
+internal data class AppFilterResult(
     val apps: List<AppInfo>,
     val showAllApps: Boolean,
 )

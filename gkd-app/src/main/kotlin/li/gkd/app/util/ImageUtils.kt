@@ -43,9 +43,8 @@ object ImageUtils {
             }
             val picDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
             val destFile = File(picDir, "$safeDirName/$fileName")
-            BufferedOutputStream(FileOutputStream(destFile)).use {
-                val ret = src.compress(format, quality, it)
-                if (!ret) return false
+            if (!writeAlbumFile(destFile) { src.compress(format, quality, it) }) {
+                return false
             }
             if (recycle && !src.isRecycled) {
                 src.recycle()
@@ -70,27 +69,61 @@ object ImageUtils {
                 Environment.DIRECTORY_DCIM + "/" + safeDirName
             )
             contentValues.put(MediaStore.MediaColumns.IS_PENDING, 1)
-            val uri: Uri = app.contentResolver.insert(contentUri, contentValues) ?: return false
-            var os: OutputStream? = null
-            try {
-                os = app.contentResolver.openOutputStream(uri)
-                src.compress(format, quality, os!!)
-                contentValues.clear()
-                contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                app.contentResolver.update(uri, contentValues, null, null)
-                return true
-            } catch (e: Exception) {
-                app.contentResolver.delete(uri, null, null)
-                e.printStackTrace()
-                return false
-            } finally {
-                try {
-                    os?.close()
-                } catch (e: IOException) {
-                    e.printStackTrace()
-                }
-            }
+            return writePendingMediaItem(
+                insert = { app.contentResolver.insert(contentUri, contentValues) },
+                openOutputStream = { app.contentResolver.openOutputStream(it) },
+                write = { src.compress(format, quality, it) },
+                publish = {
+                    contentValues.clear()
+                    contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    app.contentResolver.update(it, contentValues, null, null) > 0
+                },
+                delete = { app.contentResolver.delete(it, null, null) },
+            )
         }
 
+    }
+
+    // API < 29 writes DCIM/<package> directly: the directory may not exist yet, and a failed encode must not leave a partial image.
+    internal fun writeAlbumFile(destFile: File, write: (OutputStream) -> Boolean): Boolean {
+        val parent = destFile.parentFile
+        if (parent != null && !parent.isDirectory && !parent.mkdirs()) {
+            return false
+        }
+        val written = try {
+            BufferedOutputStream(FileOutputStream(destFile)).use(write)
+        } catch (e: IOException) {
+            e.printStackTrace()
+            false
+        }
+        if (!written) {
+            destFile.delete()
+        }
+        return written
+    }
+
+    // API 29+ publishes the pending MediaStore row only after the encoded stream is closed; any failure removes the row.
+    internal fun <T : Any> writePendingMediaItem(
+        insert: () -> T?,
+        openOutputStream: (T) -> OutputStream?,
+        write: (OutputStream) -> Boolean,
+        publish: (T) -> Boolean,
+        delete: (T) -> Unit,
+    ): Boolean {
+        val item = insert() ?: return false
+        try {
+            val written = openOutputStream(item)?.use(write) ?: false
+            if (written && publish(item)) {
+                return true
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        try {
+            delete(item)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return false
     }
 }

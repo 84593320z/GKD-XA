@@ -1,13 +1,15 @@
-import com.android.build.api.artifact.SingleArtifact
 import com.android.build.api.variant.ApplicationAndroidComponentsExtension
 import com.android.build.api.variant.ApplicationVariant
 import com.android.build.api.variant.impl.VariantOutputImpl
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+
 import li.gkd.gradle.BuildAssetAdapter
-import li.gkd.gradle.BuildAssetVariant
 import li.gkd.gradle.GenerateSourcePathsTask
 import li.gkd.gradle.GenerateUiStringsTask
+import li.gkd.gradle.GenerateDependencyNoticesTask
 import li.gkd.gradle.buildProperty
 import li.gkd.gradle.configureBuildAssets
+
 import li.gkd.gradle.gitInfo
 import li.gkd.gradle.readDebugSuffixResources
 import li.gkd.gradle.releaseBuildKey
@@ -24,12 +26,15 @@ plugins {
     alias(libs.plugins.codeorigin)
 }
 
+val includePerfCheck = providers.gradleProperty("gkdTestPerf").orNull == "true"
+
 android {
     namespace = "li.gkd.app"
     defaultConfig {
         applicationId = "li.songe.gkdx"
-        versionCode = 160
-        versionName = "1.5.9"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        versionCode = 161
+        versionName = "1.6.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -38,7 +43,7 @@ android {
             localeFilters += listOf("zh-rCN", "en")
         }
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
 
         manifestPlaceholders["buildKey"] = ""
@@ -53,11 +58,27 @@ android {
         resValues = true
     }
 
+    // UiStrings resolves R.string references from generated Kotlin sources.
+    lint {
+        checkGeneratedSources = true
+    }
+
     // Compose 的 Recomposer 会调 android.os.Trace，Android 单测默认的 mockable jar 会抛
     // "Method beginSection in android.os.Trace not mocked"；组合级单测需要它返回默认值。
     testOptions {
         unitTests.isReturnDefaultValues = true
         unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            // UpdateChannelMetadataTest runs the publisher and decodes its actual output.
+            it.inputs.files(
+                rootProject.file("scripts/release_metadata.py"),
+                rootProject.file("scripts/test_release_metadata.py"),
+                rootProject.file("version/stable.json"),
+                rootProject.file("version/beta.json"),
+                rootProject.file("CHANGELOG.md"),
+                project.buildFile,
+            ).withPathSensitivity(PathSensitivity.RELATIVE)
+        }
     }
 
 
@@ -70,7 +91,7 @@ android {
             keyPassword = buildProperty("GKD_KEY_PASSWORD").orNull
         }
     } else {
-        signingConfigs.getByName("debug")
+        null
     }
 
     val playStoreFile = buildProperty("PLAY_STORE_FILE").orNull
@@ -82,7 +103,7 @@ android {
             keyPassword = buildProperty("PLAY_KEY_PASSWORD").orNull
         }
     } else {
-        gkdSigningConfig
+        null
     }
 
     buildTypes {
@@ -106,7 +127,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             isDebuggable = false
-            signingConfig = gkdSigningConfig
+            signingConfig = gkdSigningConfig ?: signingConfigs.getByName("debug")
             matchingFallbacks += listOf("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -114,8 +135,17 @@ android {
             )
             resValue("color", "better_black", "#FF5D92")
         }
+        if (includePerfCheck) {
+            // Compile the entry point together with the app. A separate test APK cannot call
+            // methods inlined by R8, and keeping whole libraries would invalidate this check.
+            create("perfCheck") {
+                initWith(getByName("perf"))
+                applicationIdSuffix = ".perfcheck"
+                signingConfig = signingConfigs.getByName("debug")
+            }
+        }
         debug {
-            signingConfig = gkdSigningConfig
+            signingConfig = gkdSigningConfig ?: signingConfigs.getByName("debug")
             applicationIdSuffix = ".debug"
             resValue("color", "better_black", "#FF5D92")
             for ((name, value) in debugSuffixResources) {
@@ -123,6 +153,8 @@ android {
             }
         }
     }
+    sourceSets.getByName("androidTest").kotlin.srcDir("src/deviceCheck/kotlin")
+    if (includePerfCheck) sourceSets.getByName("perfCheck").kotlin.srcDir("src/deviceCheck/kotlin")
     productFlavors {
         flavorDimensions += "channel"
         create("gkd") {
@@ -158,42 +190,45 @@ val generateUiStrings = tasks.register<GenerateUiStringsTask>("generateUiStrings
 }
 androidComponents.onVariants { variant ->
     variant.sources.java?.addGeneratedSourceDirectory(generateUiStrings, GenerateUiStringsTask::outputDirectory)
+
+    val runtimeClasspath = configurations.named("${variant.name}RuntimeClasspath")
+    val resolvedRuntimeArtifacts = runtimeClasspath.map { configuration ->
+        configuration.incoming.artifactView {
+            componentFilter { componentId ->
+                componentId is ModuleComponentIdentifier
+            }
+        }.artifacts.artifacts
+    }
+    val variantTaskName = variant.name.replaceFirstChar { it.uppercase() }
+    val generateDependencyNotices = tasks.register<GenerateDependencyNoticesTask>(
+        "generate${variantTaskName}DependencyNotices",
+    ) {
+        artifacts.from(resolvedRuntimeArtifacts.map { resolved -> resolved.map { it.file } })
+        dependencyCoordinates.set(resolvedRuntimeArtifacts.map { resolved ->
+            resolved.associate { artifact ->
+                artifact.file.absolutePath to (artifact.id.componentIdentifier as ModuleComponentIdentifier).let {
+                    "${it.group}:${it.module}:${it.version}"
+                }
+            }
+        })
+        outputDirectory.set(layout.buildDirectory.dir("generated/assets/${variant.name}/dependencyNotices"))
+    }
+    variant.sources.assets?.addGeneratedSourceDirectory(
+        generateDependencyNotices,
+        GenerateDependencyNoticesTask::outputDirectory,
+    )
 }
 
 val androidBuildAssetAdapter =
     BuildAssetAdapter<ApplicationAndroidComponentsExtension, ApplicationVariant>(
-        onVariants = { components, buildType, action ->
-            val selector = if (buildType == null) {
-                components.selector().all()
-            } else {
-                components.selector().withBuildType(buildType)
-            }
-            components.onVariants(selector, action)
+        onVariants = { components, action ->
+            components.onVariants(components.selector().all(), action)
         },
         addGeneratedSourceDirectory = { variant, task ->
             variant.sources.assets?.addGeneratedSourceDirectory(
                 task,
                 GenerateSourcePathsTask::outputDirectory,
             )
-        },
-        describe = { variant ->
-            val flavorName = variant.productFlavors
-                .single { it.first == "channel" }
-                .second
-            val mainOutput = variant.outputs.single()
-            BuildAssetVariant(
-                name = variant.name,
-                flavor = flavorName,
-                buildType = requireNotNull(variant.buildType),
-                mappingFile = variant.artifacts.get(
-                    SingleArtifact.OBFUSCATION_MAPPING_FILE,
-                ),
-                versionCode = mainOutput.versionCode,
-                versionName = mainOutput.versionName,
-            )
-        },
-        computeTaskName = { variant, action, subject ->
-            variant.computeTaskName(action, subject)
         },
     )
 
@@ -208,6 +243,23 @@ androidComponents.onVariants(
     val flavorName = variant.productFlavors
         .single { it.first == "channel" }
         .second
+    val signing = android.signingConfigs.findByName(flavorName)
+    val ready = signing?.storeFile?.isFile == true && !signing.storePassword.isNullOrBlank() &&
+        !signing.keyAlias.isNullOrBlank() && !signing.keyPassword.isNullOrBlank()
+    val unsignedFlag = "${flavorName.uppercase()}_ALLOW_UNSIGNED_RELEASE_BUILD"
+    if (!ready && providers.environmentVariable(unsignedFlag).orNull != "true") {
+        // Resolve the guard only for actual packaging dependencies. This also covers
+        // aggregates, abbreviated task names and --dry-run without blocking IDE sync.
+        val suffix = variant.name.replaceFirstChar { it.uppercase() }
+        val artifactTasks = setOf("assemble$suffix", "bundle$suffix", "package$suffix", "package${suffix}Bundle", "sign${suffix}Bundle")
+        val missingSigning = providers.provider<List<Task>> {
+            val channel = if (flavorName == "gkd") "GKD" else "Play"
+            throw GradleException("$channel release signing configuration is required")
+        }
+        tasks.configureEach {
+            if (name in artifactTasks) dependsOn(missingSigning)
+        }
+    }
     variant.manifestPlaceholders.put(
         "buildKey",
         project.releaseBuildKey(flavorName, gitInfo.commitId),
@@ -250,7 +302,19 @@ dependencies {
     implementation(libs.compose.ui)
     implementation(libs.compose.ui.graphics)
     implementation(libs.compose.animation)
-    implementation(libs.compose.icons)
+
+    constraints {
+        implementation(libs.jetbrains.compose.animation)
+        implementation(libs.jetbrains.compose.animation.core)
+        implementation(libs.jetbrains.compose.animation.android)
+        implementation(libs.jetbrains.compose.animation.core.android)
+        implementation(libs.jetbrains.compose.foundation)
+        implementation(libs.jetbrains.compose.foundation.android)
+        implementation(libs.jetbrains.compose.foundation.layout)
+        implementation(libs.jetbrains.compose.foundation.layout.android)
+        implementation(libs.jetbrains.material3.window.size)
+        implementation(libs.jetbrains.material3.window.size.android)
+    }
     implementation(libs.compose.preview)
     debugImplementation(libs.compose.tooling)
 
@@ -268,9 +332,11 @@ dependencies {
     // 因此 navigation3-runtime 与 lifecycle-viewmodel-navigation3 都不再需要。
 
     testImplementation(libs.junit)
-    testImplementation("org.robolectric:robolectric:4.18")
-    testImplementation("androidx.compose.ui:ui-test-junit4:1.12.1")
-    debugImplementation("androidx.compose.ui:ui-test-manifest:1.12.1")
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.espresso)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.compose.ui.test.junit4)
+    debugImplementation(libs.compose.ui.test.manifest)
     testImplementation(libs.ktor.client.mock)
     testImplementation(libs.ktor.server.test.host)
 

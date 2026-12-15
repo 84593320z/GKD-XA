@@ -17,12 +17,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
@@ -33,10 +35,13 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import li.gkd.app.MainViewModel
+import li.gkd.app.R
 import li.gkd.app.data.settings.AiConfig
 import li.gkd.app.data.settings.AiModel
+import li.gkd.app.text.UiStrings
 import li.gkd.app.ui.component.GkAlertDialog
 import li.gkd.app.ui.component.GkCheckbox
 import li.gkd.app.ui.component.GkIcons
@@ -44,7 +49,9 @@ import li.gkd.app.ui.component.GkPageBottomSpace
 import li.gkd.app.ui.component.GkSizedIconButton
 import li.gkd.app.ui.component.GkTextSwitch
 import li.gkd.app.ui.component.PreferenceGroup
+import li.gkd.app.ui.share.safeUiErrorLogSummary
 import li.gkd.app.util.AiRuleGenerator
+import li.gkd.app.util.LogUtils
 import li.gkd.app.util.TimeUtils.throttle
 import li.gkd.app.util.ToastUtils.toast
 import li.gkd.app.util.launchLogged
@@ -59,11 +66,22 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
 
 @Composable
 fun AiProviderModelsTab(provider: AiConfig) {
+    // A restore can reuse a provider ID for a different connection. Retire the old dialogs,
+    // selections and fetch scope together, while ordinary model edits keep the tab state.
+    val target = remember(
+        provider.id, provider.protocol, provider.endpointMode, provider.apiUrl, provider.apiKey,
+        provider.anthropicVersion, provider.headers,
+    ) { Any() }
+    key(target) { AiProviderModelsContent(provider) }
+}
+
+@Composable
+private fun AiProviderModelsContent(provider: AiConfig) {
     val mainVm = MainViewModel.requireCurrent()
     val scope = rememberCoroutineScope()
 
     var fetching by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<String?>(null) }
+    var message by remember { mutableStateOf<AiProviderFeedback?>(null) }
     var query by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf<AiModel?>(null) }
     var creating by remember { mutableStateOf(false) }
@@ -85,25 +103,27 @@ fun AiProviderModelsTab(provider: AiConfig) {
     val filteredIds = remember(filtered) { filtered.mapTo(mutableSetOf()) { it.modelId } }
     val selectedIds = selected.intersect(filteredIds)
     val allFilteredSelected = filteredIds.isNotEmpty() && selectedIds == filteredIds
-
-    fun saveModels(models: List<AiModel>) {
-        AiProviders.mutate(provider.id) { it.copy(models = models) }
+    val listTitle = if (keyword.isEmpty()) {
+        stringResource(R.string.ai_model_saved_count, provider.models.size)
+    } else {
+        stringResource(R.string.ai_model_matched_count, filtered.size, provider.models.size)
     }
 
     fun setModelId(modelId: String) {
-        AiProviders.mutate(provider.id) { it.copy(model = modelId) }
+        if (!selectAiModel(provider, modelId)) toast(UiStrings.ai_provider_save_error)
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         LazyColumn(modifier = Modifier.weight(1f)) {
             item(key = "actions") {
-                AiSection(title = "模型管理") {
+                AiSection(title = stringResource(R.string.ai_model_manage)) {
                     BasicComponent(
-                        title = if (fetching) "拉取中…" else "从远端拉取模型",
-                        summary = "读取 ${
-                            if (provider.apiUrl.isBlank()) "（未填写地址）"
-                            else AiRuleGenerator.resolveModelsEndpoint(provider.apiUrl, provider.protocol)
-                        }",
+                        title = if (fetching) stringResource(R.string.ai_model_fetching) else stringResource(R.string.ai_model_fetch),
+                        summary = stringResource(
+                            R.string.ai_model_fetch_summary,
+                            if (provider.apiUrl.isBlank()) stringResource(R.string.ai_model_no_url)
+                            else AiRuleGenerator.resolveModelsEndpoint(provider.apiUrl, provider.protocol),
+                        ),
                         enabled = !fetching,
                         startAction = { AiRowIcon(imageVector = GkIcons.ArrowDownward) },
                         onClick = throttle {
@@ -115,27 +135,36 @@ fun AiProviderModelsTab(provider: AiConfig) {
                             fetching = true
                             message = null
                             scope.launchLogged {
-                                AiRuleGenerator.fetchModels(provider)
-                                    .onSuccess { remote ->
-                                        AiProviders.mutate(provider.id) { latest ->
-                                            latest.copy(models = mergeAiModels(latest.models, remote).first)
+                                try {
+                                    AiRuleGenerator.fetchModels(provider)
+                                        .onSuccess { remote ->
+                                            if (saveFetchedAiModels(provider, remote) == null) {
+                                                message = AiProviderFeedback(
+                                                    UiStrings.ai_provider_save_error,
+                                                    isError = true,
+                                                )
+                                                return@onSuccess
+                                            }
+                                            message = if (remote.isEmpty()) {
+                                                AiProviderFeedback(UiStrings.ai_provider_models_empty_response)
+                                            } else {
+                                                AiProviderFeedback(UiStrings.ai_model_fetch_success(remote.size))
+                                            }
+                                        }.onFailure { e ->
+                                            if (e is CancellationException) throw e
+                                            LogUtils.d("AI provider model fetch failed", safeUiErrorLogSummary(e))
+                                            message = aiProviderFailureFeedback(UiStrings.ai_provider_models_fetch_failed, e)
                                         }
-                                        message = if (remote.isEmpty()) {
-                                            "接口未返回模型列表"
-                                        } else {
-                                            "拉取成功：已合并远端 ${remote.size} 个模型"
-                                        }
-                                    }.onFailure { e ->
-                                        message = "拉取失败：${AiRuleGenerator.analyzeConnectionError(e)}（${e.message}）"
-                                    }
-                                fetching = false
+                                } finally {
+                                    fetching = false
+                                }
                             }
                         },
                     )
                     AiRowDivider(hasLeading = false)
                     BasicComponent(
-                        title = "添加自定义模型",
-                        summary = "手动填写 Model ID，用于接口不开放模型列表的服务商",
+                        title = stringResource(R.string.ai_model_add_custom),
+                        summary = stringResource(R.string.ai_model_add_custom_summary),
                         enabled = !fetching,
                         startAction = { AiRowIcon(imageVector = GkIcons.Add) },
                         onClick = throttle {
@@ -145,8 +174,8 @@ fun AiProviderModelsTab(provider: AiConfig) {
                     )
                     AiRowDivider(hasLeading = false)
                     BasicComponent(
-                        title = if (selectionMode) "退出多选" else "批量管理模型",
-                        summary = "仅对当前列表多选、全选和删除；更改搜索会清空选择",
+                        title = if (selectionMode) stringResource(R.string.ai_model_exit_multiselect) else stringResource(R.string.ai_model_bulk_manage),
+                        summary = stringResource(R.string.ai_model_bulk_summary),
                         enabled = !fetching,
                         startAction = { AiRowIcon(imageVector = GkIcons.Check) },
                         onClick = throttle {
@@ -154,11 +183,11 @@ fun AiProviderModelsTab(provider: AiConfig) {
                             selected = emptySet()
                         },
                     )
-                    message?.let { text ->
+                    message?.let { result ->
                         AiRowDivider(hasLeading = false)
                         AiHint(
-                            text = text,
-                            error = text.startsWith("拉取失败"),
+                            text = result.text,
+                            error = result.isError,
                         )
                     }
                 }
@@ -174,17 +203,11 @@ fun AiProviderModelsTab(provider: AiConfig) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 8.dp),
-                    label = "搜索模型",
+                    label = stringResource(R.string.ai_model_search),
                     useLabelAsPlaceholder = true,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                 )
-            }
-
-            val listTitle = if (keyword.isEmpty()) {
-                "已保存 ${provider.models.size} 个模型"
-            } else {
-                "匹配 ${filtered.size} / ${provider.models.size} 个模型"
             }
 
             if (filtered.isEmpty()) {
@@ -192,9 +215,9 @@ fun AiProviderModelsTab(provider: AiConfig) {
                     AiSection(title = listTitle) {
                         AiHint(
                             text = if (provider.models.isEmpty()) {
-                                "还没有模型，先「从远端拉取模型」或手动添加"
+                                stringResource(R.string.ai_model_none)
                             } else {
-                                "没有匹配的模型"
+                                stringResource(R.string.ai_model_no_matches)
                             },
                             modifier = Modifier.padding(vertical = 20.dp),
                         )
@@ -241,7 +264,7 @@ fun AiProviderModelsTab(provider: AiConfig) {
             PreferenceGroup {
                 Column {
                     Text(
-                        text = "当前列表：已选 ${selectedIds.size} / ${filtered.size} 个模型",
+                        text = stringResource(R.string.ai_model_selected_count, selectedIds.size, filtered.size),
                         style = MiuixTheme.textStyles.body2,
                         modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
                     )
@@ -255,19 +278,19 @@ fun AiProviderModelsTab(provider: AiConfig) {
                         GkSizedIconButton(
                             size = 48.dp,
                             iconSize = 24.dp,
-                            onClickLabel = "退出多选",
+                            onClickLabel = stringResource(R.string.ai_model_exit_multiselect),
                             onClick = throttle {
                                 selectionMode = false
                                 selected = emptySet()
                             },
                             imageVector = GkIcons.Close,
-                            contentDescription = "退出多选",
+                            contentDescription = stringResource(R.string.ai_model_exit_multiselect),
                         )
                         TextButton(
                             text = when {
-                                allFilteredSelected -> "取消全选"
-                                keyword.isNotEmpty() -> "全选匹配项"
-                                else -> "全选"
+                                allFilteredSelected -> stringResource(R.string.ai_model_deselect_all)
+                                keyword.isNotEmpty() -> stringResource(R.string.ai_model_select_matches)
+                                else -> stringResource(R.string.ai_model_select_all)
                             },
                             enabled = filteredIds.isNotEmpty() && !fetching,
                             modifier = Modifier.weight(1f),
@@ -276,7 +299,7 @@ fun AiProviderModelsTab(provider: AiConfig) {
                             },
                         )
                         TextButton(
-                            text = "删除",
+                            text = stringResource(R.string.action_delete),
                             enabled = selectedIds.isNotEmpty() && !fetching,
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.textButtonColorsPrimary(
@@ -288,15 +311,22 @@ fun AiProviderModelsTab(provider: AiConfig) {
                                 val idsToDelete = selectedIds
                                 scope.launch {
                                     if (!mainVm.dialogRequests.confirm(
-                                            title = "删除模型",
-                                            text = "确定删除当前列表中选中的 ${idsToDelete.size} 个模型？",
-                                            confirmText = "删除",
+                                            title = UiStrings.ai_model_delete,
+                                            text = UiStrings.ai_model_delete_confirmation(idsToDelete.size),
+                                            confirmText = UiStrings.action_delete,
                                             error = true,
                                         )
                                     ) return@launch
-                                    saveModels(provider.models.filterNot { it.modelId in idsToDelete })
-                                    toast("已删除 ${idsToDelete.size} 个模型")
-                                    selected = emptySet()
+                                    val deleted = deleteAiModels(provider, idsToDelete)
+                                    when {
+                                        deleted == null || deleted == 0 -> message = AiProviderFeedback(
+                                            UiStrings.ai_provider_save_error, isError = true,
+                                        )
+                                        else -> {
+                                            toast(UiStrings.ai_model_deleted_count(deleted))
+                                            selected = emptySet()
+                                        }
+                                    }
                                 }
                             },
                         )
@@ -312,22 +342,34 @@ fun AiProviderModelsTab(provider: AiConfig) {
             isNew = creating,
             onDismiss = { editing = null },
             onSubmit = { saved ->
-                val ids = provider.models.map { it.modelId }.filter { it != model.modelId }
-                if (saved.modelId in ids) {
-                    toast("模型 ${saved.modelId} 已存在")
-                    return@ModelEditDialog
+                when (saveAiModel(provider, model.takeUnless { creating }, saved)) {
+                    AiModelSaveResult.Duplicate -> {
+                        toast(UiStrings.ai_model_duplicate(saved.modelId))
+                        return@ModelEditDialog
+                    }
+                    AiModelSaveResult.Missing -> {
+                        editing = null
+                        message = AiProviderFeedback(UiStrings.ai_provider_save_error, isError = true)
+                        return@ModelEditDialog
+                    }
+                    AiModelSaveResult.Saved -> Unit
                 }
-                val rest = provider.models.filterNot { it.modelId == model.modelId }
-                val models = if (creating) rest + saved else rest.replaceFirst(saved)
-                saveModels(models)
                 editing = null
-                message = if (creating) "已添加 ${saved.displayName}" else "已更新 ${saved.displayName}"
+                message = AiProviderFeedback(
+                    if (creating) UiStrings.ai_model_added(saved.displayName)
+                    else UiStrings.ai_model_updated(saved.displayName),
+                )
             },
             onDelete = if (creating) null else {
                 {
-                    saveModels(provider.models.filterNot { it.modelId == model.modelId })
+                    val deleted = deleteAiModels(provider, setOf(model.modelId))
                     editing = null
-                    message = "已删除 ${model.displayName}"
+                    message = AiProviderFeedback(
+                        if (deleted == 1) UiStrings.ai_model_deleted(model.displayName)
+                        else if (deleted != null && deleted > 1) UiStrings.ai_model_deleted_count(deleted)
+                        else UiStrings.ai_provider_save_error,
+                        isError = deleted == null || deleted <= 0,
+                    )
                 }
             },
         )
@@ -355,7 +397,7 @@ internal fun ModelRow(
         },
         role = if (selectionMode) Role.Checkbox else Role.RadioButton,
         onClick = if (selectionMode) onToggleChecked else onSetCurrent,
-        onClickLabel = if (selectionMode) null else "设为当前模型",
+        onClickLabel = if (selectionMode) null else stringResource(R.string.ai_model_set_current),
         endActions = {
             if (selectionMode) {
                 GkCheckbox(
@@ -367,10 +409,10 @@ internal fun ModelRow(
                 GkSizedIconButton(
                     size = 48.dp,
                     iconSize = 24.dp,
-                    onClickLabel = "编辑模型参数",
+                    onClickLabel = stringResource(R.string.ai_model_edit_params),
                     onClick = throttle(fn = onEdit),
                     imageVector = GkIcons.Edit,
-                    contentDescription = "编辑",
+                    contentDescription = stringResource(R.string.action_edit),
                 )
                 Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
                     AiRadioIndicator(selected = isCurrent)
@@ -382,9 +424,9 @@ internal fun ModelRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                AiTagChip(text = "上下文 ${formatTokens(model.contextWindow)}")
-                if (model.reasoning == true) AiTagChip(text = "支持思考")
-                if (isCurrent) AiTagChip(text = "当前", emphasized = true)
+                AiTagChip(text = stringResource(R.string.ai_model_context, formatTokens(model.contextWindow)))
+                if (model.reasoning == true) AiTagChip(text = stringResource(R.string.ai_model_reasoning))
+                if (isCurrent) AiTagChip(text = stringResource(R.string.ai_model_current), emphasized = true)
             }
         },
     ) {
@@ -419,59 +461,59 @@ private fun ModelEditDialog(
     var contextWindow by remember(model.modelId, isNew) {
         mutableStateOf(model.contextWindow.takeIf { it > 0 }?.toString().orEmpty())
     }
-    var reasoning by remember(model.modelId, isNew) { mutableStateOf(model.reasoning == true) }
-    val contextError = contextWindow.takeIf { it.isNotBlank() && it.toIntOrNull() == null }
+    var reasoning by remember(model.modelId, isNew) { mutableStateOf(model.reasoning) }
+    val contextError = contextWindow.takeIf { it.isNotBlank() && (it.trim().toIntOrNull() ?: -1) < 0 }
     val canSave = displayName.isNotBlank() && modelId.isNotBlank() && contextError == null
 
     GkAlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(text = if (isNew) "添加模型" else "编辑模型") },
+        title = { Text(text = if (isNew) stringResource(R.string.ai_model_add) else stringResource(R.string.ai_model_edit)) },
         text = {
             Column {
-                FieldLabel("显示名称")
+                FieldLabel(stringResource(R.string.ai_model_display_name))
                 TextField(
                     value = displayName,
                     onValueChange = { displayName = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = "显示名称",
+                    label = stringResource(R.string.ai_model_display_name),
                     useLabelAsPlaceholder = true,
                     singleLine = true,
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                FieldLabel("Model ID")
+                FieldLabel(stringResource(R.string.ai_model_id))
                 TextField(
                     value = modelId,
                     onValueChange = { modelId = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = "Model ID",
+                    label = stringResource(R.string.ai_model_id),
                     useLabelAsPlaceholder = true,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                FieldLabel("上下文长度（tokens，可留空）")
+                FieldLabel(stringResource(R.string.ai_model_context_length))
                 TextField(
                     value = contextWindow,
                     onValueChange = { contextWindow = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = "上下文长度（tokens，可留空）",
+                    label = stringResource(R.string.ai_model_context_length),
                     useLabelAsPlaceholder = true,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )
                 contextError?.let {
-                    AiHint(text = "上下文长度需为正整数", error = true, contentPadding = PaddingValues(top = 8.dp))
+                    AiHint(text = stringResource(R.string.ai_model_context_invalid), error = true, contentPadding = PaddingValues(top = 8.dp))
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 GkTextSwitch(
-                    title = "支持思考",
-                    subtitle = "仅用于列表标记，生成时仍按服务商参数请求",
-                    checked = reasoning,
+                    title = stringResource(R.string.ai_model_reasoning),
+                    subtitle = stringResource(R.string.ai_model_reasoning_summary),
+                    checked = reasoning == true,
                     onCheckedChange = { reasoning = it },
                 )
                 onDelete?.let { delete ->
                     TextButton(
-                        text = "删除该模型",
+                        text = stringResource(R.string.ai_model_delete_single),
                         onClick = throttle(fn = delete),
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.textButtonColors(
@@ -483,13 +525,13 @@ private fun ModelEditDialog(
         },
         dismissButton = {
             TextButton(
-                text = "取消",
+                text = stringResource(R.string.action_cancel),
                 onClick = throttle(fn = onDismiss),
             )
         },
         confirmButton = {
             TextButton(
-                text = "保存",
+                text = stringResource(R.string.action_save),
                 enabled = canSave,
                 onClick = throttle {
                     onSubmit(
@@ -504,10 +546,4 @@ private fun ModelEditDialog(
             )
         },
     )
-}
-
-/** 保持原有顺序替换模型；模型不在列表里时追加（远端拉取的编辑场景）。 */
-private fun List<AiModel>.replaceFirst(model: AiModel): List<AiModel> {
-    val index = indexOfFirst { it.modelId == model.modelId }
-    return if (index < 0) this + model else toMutableList().also { it[index] = model }
 }

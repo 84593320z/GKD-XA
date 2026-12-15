@@ -1,7 +1,9 @@
+// GKD-XA modification: reject duplicate or expired pairing work. See gkd-priv-ui/README.md.
 package priv.kit.ui.adb.pairing
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -50,7 +52,8 @@ internal class PrivilegeUiAdbPairingActions(
     private var pendingNotificationFallbackDecision:
         CompletableDeferred<NotificationFallbackDecision>? = null
     private var notificationEventsJob: Job? = null
-    private val pairingSession = PrivilegeUiPairingSession(acquireInteractivePermit)
+    private var requestedNotificationGeneration: Long? = null
+    private val pairingSession = PrivilegeUiPairingSession(acquireInteractivePermit, SystemClock::elapsedRealtime)
     private val notificationOwnerId: String
         get() = store.notificationPairingOwnerId
 
@@ -67,7 +70,19 @@ internal class PrivilegeUiAdbPairingActions(
         }
     }
 
+    private fun canContinuePairing(session: Int? = null): Boolean {
+        // A stale coroutine must not expire or cancel its successor.
+        if (session != null && !pairingSession.isCurrent(session)) return false
+        if (!pairingSession.expired) return true
+        stopNotificationPairing()
+        return false
+    }
+
+    private fun canAcceptPairingInput(): Boolean =
+        canContinuePairing() && pairingSession.acceptsInput(store.state.value.pairingStatus)
+
     fun updatePairingCode(value: String) {
+        if (!canAcceptPairingInput()) return
         val recoveringFromFailure = store.state.value.pairingStatus == PrivilegeUiAdbPairingStatus.FAILED
         store.updateState { current ->
             if (!recoveringFromFailure) {
@@ -101,7 +116,7 @@ internal class PrivilegeUiAdbPairingActions(
     suspend fun startNotificationPairing(
         requestNotificationPermission: suspend () -> PrivilegeUiPermissionState?,
     ) {
-
+        if (!canContinuePairing() || pairingSession.submitting) return
         if (PrivilegeUiStartGate.isSilentStartInProgress) return
         if (store.state.value.pairingNotificationPermissionWarningVisible) {
             return
@@ -313,6 +328,7 @@ internal class PrivilegeUiAdbPairingActions(
     }
 
     private fun startPairingSession() {
+        if (!canContinuePairing() || pairingSession.submitting) return
         if (!pairingSession.acquire()) return
         val adbDeviceName = store.currentAdbDeviceNameOverride()
         val session = pairingSession.begin(adbDeviceName)
@@ -328,7 +344,7 @@ internal class PrivilegeUiAdbPairingActions(
     }
 
     private fun startPairingWithNotification() {
-        if (!pairingSession.acquire()) return
+        if (!canContinuePairing() || pairingSession.submitting || !pairingSession.acquire()) return
         startPairingSession()
         startNotificationUi()
     }
@@ -350,18 +366,20 @@ internal class PrivilegeUiAdbPairingActions(
         val job = createPairingJob("priv-ui-pairing-session") discovery@{
             val manager = Privilege.createAdbManager(adbDeviceName = adbDeviceName)
             var monitoredPort = initialPort
-            while (isActive && pairingSession.isCurrent(session)) {
+            while (isActive && canContinuePairing(session)) {
                 if (monitoredPort == null) {
                     val discovery = try {
                         val port = store.retryOnLocalNetworkPermissionGrant {
+                            if (!canContinuePairing(session)) throw CancellationException()
                             manager.discoverPairingPort(PAIRING_DISCOVERY_ATTEMPT_TIMEOUT_MILLIS)
                         }
+                        if (!canContinuePairing(session)) return@discovery
                         val identityInfo = withContext(Dispatchers.IO) {
                             runCatching { manager.getIdentityInfo() }.getOrNull()
                         }
                         port to identityInfo
                     } catch (throwable: Throwable) {
-                        if (throwable is CancellationException || !pairingSession.isCurrent(session)) {
+                        if (throwable is CancellationException || !canContinuePairing(session)) {
                             return@discovery
                         }
                         val retryText = store.resourceText(R.string.priv_ui_pairing_search_attempt)
@@ -374,7 +392,7 @@ internal class PrivilegeUiAdbPairingActions(
                         continue
                     }
 
-                    if (!pairingSession.isCurrent(session)) return@discovery
+                    if (!canContinuePairing(session)) return@discovery
                     val (port, identityInfo) = discovery
                     val transition = privilegeAdbPairingDiscoveryTransition(pairingSession.port, port)
                     pairingSession.discovered(port, adbDeviceName)
@@ -390,7 +408,7 @@ internal class PrivilegeUiAdbPairingActions(
                     }
                 }
 
-                while (isActive && pairingSession.isCurrent(session)) {
+                while (isActive && canContinuePairing(session)) {
                     val port = monitoredPort
                     val portListening = runInterruptible(Dispatchers.IO) {
                         isLocalPairingPortListening(port)
@@ -398,7 +416,7 @@ internal class PrivilegeUiAdbPairingActions(
                     if (!portListening) break
                     delay(PAIRING_PORT_MONITOR_INTERVAL_MILLIS.milliseconds)
                 }
-                if (!pairingSession.isCurrent(session)) return@discovery
+                if (!canContinuePairing(session)) return@discovery
 
                 val transition = privilegeAdbPairingDiscoveryTransition(pairingSession.port, null)
                 pairingSession.lostEndpoint()
@@ -418,7 +436,7 @@ internal class PrivilegeUiAdbPairingActions(
 
     private fun submitPairingCode(pairingCode: String) {
         if (!isPrivilegeUiWirelessAdbSupported()) return
-        if (!store.state.value.pairingStatus.isPrivilegeUiPairingSessionActive()) return
+        if (!canAcceptPairingInput()) return
         if (!pairingSession.acquire()) return
         val code = pairingCode.trim()
         if (!code.isPrivilegeUiPairingCode()) {
@@ -444,7 +462,7 @@ internal class PrivilegeUiAdbPairingActions(
         }
 
         val adbDeviceName = pairingSession.deviceName
-        val session = pairingSession.nextOperation()
+        val session = pairingSession.trySubmit() ?: return
         val pairingText = store.resourceText(R.string.priv_ui_pairing_with_port)
         updatePairingStatus(
             status = PrivilegeUiAdbPairingStatus.PAIRING,
@@ -453,12 +471,13 @@ internal class PrivilegeUiAdbPairingActions(
         )
         store.appendStartupLog(store.resolveText(pairingText))
         val job = createPairingJob("priv-ui-pairing-submit") submit@{
+            if (!canContinuePairing(session)) return@submit
             try {
                 val result = Privilege.createAdbManager(adbDeviceName = adbDeviceName).pair(
                     pairingCode = code,
                     port = port,
                 )
-                if (!pairingSession.isCurrent(session)) return@submit
+                if (!canContinuePairing(session)) return@submit
 
                 pairingSession.finishOperation()
                 val text = store.resourceText(R.string.priv_ui_pairing_success_text)
@@ -469,9 +488,10 @@ internal class PrivilegeUiAdbPairingActions(
                 pairingSession.release()
                 enableTcpModeAfterPairing()
             } catch (throwable: Throwable) {
-                if (throwable is CancellationException || !pairingSession.isCurrent(session)) {
+                if (throwable is CancellationException || !canContinuePairing(session)) {
                     return@submit
                 }
+                pairingSession.submissionFailed(session)
                 pairingSession.discovered(port, adbDeviceName)
                 val failureKind = PrivilegeUiFailureKind.PAIRING_FAILED
                 val text = store.resourceText(failureKind.messageResId)
@@ -493,6 +513,8 @@ internal class PrivilegeUiAdbPairingActions(
     }
 
     private fun startNotificationUi() {
+        val startedAt = pairingSession.startedAtElapsedRealtime ?: return
+        if (!canContinuePairing()) return
         val context = store.requireContext()
         val text = store.state.value.pairingText
             ?: store.resourceText(R.string.priv_ui_pairing_search_text)
@@ -504,15 +526,17 @@ internal class PrivilegeUiAdbPairingActions(
                 statusText = text,
                 notificationChannelId = store.config.notificationPairingChannelId,
                 notificationId = store.config.notificationPairingNotificationId,
+                sessionStartedAtElapsedRealtime = startedAt,
             )
         } catch (throwable: Throwable) {
             startFailure = throwable
             store.showFailure(PrivilegeUiFailureKind.PAIRING_NOTIFICATION_FAILED)
             store.appendStartupLog(throwable.toPrivilegeUiDiagnosticString())
-            false
+            null
         }
-        store.updateState { it.copy(notificationPairingRunning = started) }
-        if (!started && startFailure == null) {
+        requestedNotificationGeneration = started
+        store.updateState { it.copy(notificationPairingRunning = started != null) }
+        if (started == null && startFailure == null) {
             store.showFailure(PrivilegeUiFailureKind.NOTIFICATION_PERMISSION_REQUIRED)
         }
     }
@@ -521,8 +545,13 @@ internal class PrivilegeUiAdbPairingActions(
         text: PrivilegeUiText,
         stopNotification: Boolean,
     ) {
+        // Late host/notification cancellation must not clear an already-committed result.
+        if (pairingSession.startedAtElapsedRealtime == null &&
+            store.state.value.pairingStatus == PrivilegeUiAdbPairingStatus.PAIRED
+        ) return
         val wasActive = store.state.value.pairingStatus.isPrivilegeUiPairingSessionActive()
         pairingSession.invalidate()
+        requestedNotificationGeneration = null
         if (stopNotification) {
             PrivilegeAdbPairingService.stop(store.requireContext(), notificationOwnerId)
         }
@@ -546,10 +575,17 @@ internal class PrivilegeUiAdbPairingActions(
                 stopIfNotificationLostWithoutInteractionHost()
             }
             is PrivilegeAdbPairingNotificationEvent.Stop -> {
+                if (pairingSession.startedAtElapsedRealtime == null) return
                 stopPairingSession(
                     text = store.resourceText(R.string.priv_ui_pairing_stopped),
                     stopNotification = false,
                 )
+            }
+            is PrivilegeAdbPairingNotificationEvent.StartRejected -> {
+                if (event.requestGeneration == requestedNotificationGeneration) {
+                    requestedNotificationGeneration = null
+                    store.updateState { it.copy(notificationPairingRunning = false) }
+                }
             }
             is PrivilegeAdbPairingNotificationEvent.Detached -> {
                 store.updateState { it.copy(notificationPairingRunning = false) }

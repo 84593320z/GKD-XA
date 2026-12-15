@@ -35,7 +35,7 @@ data class GkRuleStatsData(
                 add(if (enabledAppGroups != null) UiStrings.app_rule_group_enabled_stats(enabledAppGroups, it)
                     else UiStrings.app_rule_group_stats(prefix, it))
             }
-        }.joinToString("，")
+        }.joinToString(UiStrings.rule_stats_separator)
 }
 
 @Composable

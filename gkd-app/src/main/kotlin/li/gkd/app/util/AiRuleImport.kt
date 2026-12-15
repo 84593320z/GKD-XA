@@ -1,6 +1,7 @@
 package li.gkd.app.util
 
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
@@ -12,9 +13,29 @@ import li.songe.json5.Json5
 
 /** Bind untrusted generated rules to the snapshot before either executing or importing them. */
 internal object AiRuleImport {
-    fun parse(text: String, expectedAppId: String): RawSubscription {
+    // The rule schema is shallow. Bound even unknown fields before any conversion or validation.
+    private const val MAX_DEPTH = 64
+    private const val DEPTH_ERROR = "AI rule data is nested too deeply"
+
+    private fun checkDepth(element: JsonElement, depth: Int = 0) {
+        require(depth <= MAX_DEPTH) { DEPTH_ERROR }
+        when (element) {
+            is JsonObject -> element.values.forEach { checkDepth(it, depth + 1) }
+            is JsonArray -> element.forEach { checkDepth(it, depth + 1) }
+            is JsonPrimitive -> Unit
+        }
+    }
+
+    fun parse(text: String, expectedAppId: String): RawSubscription = try {
         require(expectedAppId.isNotBlank()) { "Missing snapshot application" }
         val root = Json5.parseToJsonElement(extract(text)) as? JsonObject ?: error("Expected rule object")
+        checkDepth(root)
+        parseRoot(root, expectedAppId)
+    } catch (error: StackOverflowError) {
+        throw IllegalArgumentException(DEPTH_ERROR, error)
+    }
+
+    private fun parseRoot(root: JsonObject, expectedAppId: String): RawSubscription {
         require(!root.containsKey("globalGroups") || (root["globalGroups"] as? JsonArray)?.isEmpty() == true) { "Global AI rules are not supported" }
         val appObject = if (root.containsKey("apps")) {
             val apps = root["apps"] as? JsonArray ?: error("Expected application array")
@@ -34,7 +55,7 @@ internal object AiRuleImport {
             }
             require(keys.distinct().size == keys.size) { "Duplicate AI rule keys" }
         }
-        val app = SubscriptionInputParser.parse(appObject.toString()).parseApp()
+        val app = SubscriptionInputParser.fromObject(appObject).parseApp()
         require(app.groups.isNotEmpty() && app.groups.all { it.rules.isNotEmpty() }) { "AI rules are empty" }
         require(app.groups.size == (appObject["groups"] as? JsonArray)?.size) { "Duplicate AI group keys" }
         require(app.groups.map { it.key }.distinct().size == app.groups.size) { "Duplicate AI group keys" }
@@ -56,10 +77,14 @@ internal object AiRuleImport {
     }
 
     /** AI output is a closed batch: its scope keys never refer to pre-existing local groups. */
-    fun merge(current: RawSubscription, generated: RawSubscription): RawSubscription {
+    fun merge(
+        current: RawSubscription,
+        generated: RawSubscription,
+        reservedKeys: Set<Int> = emptySet(),
+    ): RawSubscription {
         val app = generated.apps.single()
         val usedKeys = current.apps.find { it.id == app.id }?.groups
-            .orEmpty().mapTo(mutableSetOf()) { it.key }
+            .orEmpty().mapTo(reservedKeys.toMutableSet()) { it.key }
         require(app.groups.map { it.key }.distinct().size == app.groups.size) { "Duplicate AI group keys" }
         val assignedKeys = app.groups.associate { group ->
             val key = if (usedKeys.add(group.key)) group.key else {
@@ -72,6 +97,8 @@ internal object AiRuleImport {
         val isolated = app.copy(groups = app.groups.map { group ->
             group.copy(
                 key = assignedKeys.getValue(group.key),
+                enable = false,
+                requiresManualEnable = true,
                 scopeKeys = group.scopeKeys?.map { assignedKeys.getValue(it) },
             )
         })

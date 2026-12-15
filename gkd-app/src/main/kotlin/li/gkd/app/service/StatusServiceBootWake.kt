@@ -55,7 +55,8 @@ class StatusServiceJobService : JobService() {
             }
             if (ready) {
                 try {
-                    StatusService.autoStart()
+                    // 周期任务在后台跑，不享受前台服务启动豁免，被拒是常态：只记日志，不弹 Toast。
+                    StatusService.autoStart(toastOnFailure = false)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {

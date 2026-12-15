@@ -1,0 +1,54 @@
+Supplement to third-party-NOTICES.txt
+
+The archive scan records the documents distributed inside each dependency.
+The following credits and terms are supplied separately by the application.
+For components identified as Apache License 2.0 in the dependency list or
+below, see the complete license in assets/Apache-2.0-LICENSE, also displayed
+on this screen. All component-specific notices remain applicable.
+
+Apache License 2.0
+
+com.github.getActivity:DeviceCompat:2.6
+Copyright 2025 Huang JinQun
+https://github.com/getActivity/DeviceCompat/blob/2.6/LICENSE
+https://github.com/getActivity/DeviceCompat/blob/2.6/README.md
+
+com.github.getActivity:Toaster:15.0
+Copyright 2018 Huang JinQun
+https://github.com/getActivity/Toaster/blob/15.0/LICENSE
+https://github.com/getActivity/Toaster/blob/15.0/README.md
+
+com.google.guava:listenablefuture:1.0
+Copyright (C) 2007 The Guava Authors
+Authors: Sven Mawson, Nishant Thakkar
+https://repo.maven.apache.org/maven2/com/google/guava/listenablefuture/1.0/listenablefuture-1.0-sources.jar
+https://repo.maven.apache.org/maven2/com/google/guava/guava-parent/26.0-android/guava-parent-26.0-android.pom
+
+Shizuku API
+dev.rikka.shizuku:aidl:13.1.5
+dev.rikka.shizuku:api:13.1.5
+dev.rikka.shizuku:provider:13.1.5
+dev.rikka.shizuku:shared:13.1.5
+https://github.com/RikkaApps/Shizuku-API/blob/aaba9928f50f9df62c5e429318de14a0ed473480/LICENSE
+
+MIT License
+
+Copyright (c) 2021 RikkaW
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

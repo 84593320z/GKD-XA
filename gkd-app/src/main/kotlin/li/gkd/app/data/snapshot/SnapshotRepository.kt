@@ -10,6 +10,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -18,7 +19,10 @@ import kotlinx.serialization.json.JsonObject
 import li.gkd.app.text.UiStrings
 import li.gkd.app.data.ComplexSnapshot
 import li.gkd.app.snapshot.SnapshotFileLayout
+import li.gkd.app.snapshot.nextMonotonicSnapshotId
 import li.gkd.app.snapshot.commitSnapshotDirectory
+import li.gkd.app.store.GithubUploadRecoveryStore
+import li.gkd.app.store.GithubUploadRecoveryRecord
 import li.gkd.db.Snapshot
 import li.gkd.app.util.LogUtils
 import li.gkd.app.util.ZipUtils
@@ -32,28 +36,111 @@ import li.gkd.db.Db
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
 import java.util.UUID
+import java.util.zip.ZipFile
 
 object SnapshotRepository : SnapshotStore(
     snapshotDao = Db.snapshotDao,
     snapshotRoot = FolderUtils.snapshotFolder,
+    recoveryStore = GithubUploadRecoveryStore(),
 )
 
 data class SnapshotUploadArchive(
     val file: File,
     val screenshotModifiedAt: Long,
+    val screenshotSha256: String,
 )
+
+internal fun snapshotUploadArchiveFileName(snapshotId: Long, capturedAt: Long?): String =
+    "${ExportFileNames.timestamp(capturedAt ?: snapshotId)}-$snapshotId.zip"
+
+// Omitting the digest reproduces the original on-disk key byte for byte.
+internal fun snapshotUploadPersistenceKey(
+    snapshot: Snapshot,
+    screenshotModifiedAt: Long?,
+    screenshotSha256: String? = null,
+): String {
+    val identity = buildString {
+        listOf(
+            "id" to snapshot.id.toString(),
+            "capturedAt" to snapshot.capturedAt?.toString(),
+            "appId" to snapshot.appId,
+            "activityId" to snapshot.activityId,
+            "screenHeight" to snapshot.screenHeight.toString(),
+            "screenWidth" to snapshot.screenWidth.toString(),
+            "isLandscape" to snapshot.isLandscape.toString(),
+            "screenshotModifiedAt" to screenshotModifiedAt?.toString(),
+        ).forEach { (name, value) ->
+            append(name).append('=')
+            if (value == null) append("-1:") else append(value.length).append(':').append(value)
+            append(';')
+        }
+        if (screenshotSha256 != null) append("sha256=").append(screenshotSha256)
+    }
+    val digest = MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+    return "snapshot:" + digest.toHexString()
+}
+
+private fun InputStream.screenshotDigest(): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+    while (true) {
+        val count = read(buffer)
+        if (count < 0) break
+        digest.update(buffer, 0, count)
+    }
+    return digest.digest().toHexString()
+}
+
+/** Called on IO only. Match metadata first, then hash at most one file per candidate snapshot. */
+internal fun matchingSnapshotRecovery(
+    records: List<GithubUploadRecoveryRecord>,
+    snapshot: Snapshot,
+    screenshot: File,
+): GithubUploadRecoveryRecord? {
+    val modifiedAt = screenshot.takeIf { it.isFile }?.lastModified()
+    val digest by lazy { screenshot.inputStream().use { it.screenshotDigest() } }
+    val match = records.firstOrNull { record ->
+        val timestamp = record.screenshotModifiedAt ?: modifiedAt
+        val hash = record.screenshotSha256
+        snapshotUploadPersistenceKey(snapshot, timestamp, hash) == record.persistenceKey &&
+            if (hash == null) modifiedAt != null && timestamp == modifiedAt else hash == digest
+    } ?: return null
+    // An old key proves only the mtime. Freeze the matched bytes for a later reconciliation,
+    // without changing the original key used to remove the record from disk.
+    return if (match.screenshotSha256 != null) match else {
+        match.copy(screenshotModifiedAt = modifiedAt, screenshotSha256 = digest)
+    }
+}
 
 private const val MAX_RECENT_SNAPSHOT_IDS = 100
 
-open class SnapshotStore(
+private val stagedDeletePattern = Regex("^\\.(\\d+)\\.delete-[0-9a-fA-F-]+$")
+
+private fun File.stagedDeleteId(): Long? {
+    val match = stagedDeletePattern.matchEntire(name) ?: return null
+    val id = match.groupValues[1].toLongOrNull() ?: return null
+    // A failed stat must not authorize pruning the row that keeps a staged copy recoverable.
+    return id.takeIf { Files.readAttributes(toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS).isDirectory }
+}
+
+private fun File.snapshotEntries(): Array<File> =
+    listFiles() ?: throw IOException("Unable to list snapshot storage")
+
+open class SnapshotStore internal constructor(
     private val snapshotDao: Snapshot.SnapshotDao,
     snapshotRoot: File,
+    private val recoveryStore: GithubUploadRecoveryStore? = null,
+    private val sharedArchiveDirectory: () -> File = { FolderUtils.sharedDir },
 ) {
     private val mutationMutex = Mutex()
     private val fileLayout = SnapshotFileLayout(snapshotRoot)
+    private val activeUploadArchives = mutableMapOf<File, Long>()
 
     fun snapshotFile(id: Long): File = fileLayout.committed(id).snapshotFile
 
@@ -72,17 +159,15 @@ open class SnapshotStore(
                 snapshotDao.queryIds().forEach { snapshotDao.deleteById(it) }
                 return@withContext
             }
-            val entries = root.listFiles() ?: throw IOException("Unable to list snapshot storage")
+            val entries = root.snapshotEntries()
             val databaseIds = snapshotDao.queryIds().toMutableSet()
-            val deletePattern = Regex("^\\.(\\d+)\\.delete-[0-9a-fA-F-]+$")
             val tempPattern = Regex("^\\.\\d+\\.tmp$")
 
-            entries.filter { it.isDirectory }.forEach { entry ->
+            entries.forEach { entry ->
                 when {
-                    tempPattern.matches(entry.name) -> entry.deleteRecursivelyRequired()
+                    tempPattern.matches(entry.name) && entry.isDirectory -> entry.deleteRecursivelyRequired()
                     else -> {
-                        val match = deletePattern.matchEntire(entry.name) ?: return@forEach
-                        val id = match.groupValues[1].toLongOrNull() ?: return@forEach
+                        val id = entry.stagedDeleteId() ?: return@forEach
                         val published = fileLayout.committed(id)
                         val target = published.directory
                         if (id !in databaseIds) {
@@ -91,7 +176,7 @@ open class SnapshotStore(
                             if (!entry.renameTo(target)) {
                                 throw IOException("Unable to restore snapshot directory $id")
                             }
-                        } else if (published.hasCompleteFiles) {
+                        } else if (published.canDiscardStagedDirectory) {
                             entry.deleteRecursivelyRequired()
                         } // Keep the staged copy if the published copy is incomplete or unreadable.
                     }
@@ -112,7 +197,7 @@ open class SnapshotStore(
                 }
             }
 
-            (root.listFiles() ?: throw IOException("Unable to list snapshot storage"))
+            root.snapshotEntries()
                 .filter { it.isDirectory }
                 .forEach { entry ->
                     val id = entry.name.toLongOrNull() ?: return@forEach
@@ -128,18 +213,39 @@ open class SnapshotStore(
     }
 
     suspend fun markUploaded(
-        snapshotId: Long,
+        snapshot: Snapshot,
         githubAssetId: Int,
         screenshotModifiedAt: Long,
+        replaceExisting: Boolean = false,
+        screenshotSha256: String? = null,
     ): Boolean = mutationMutex.withLock {
         withContext(Dispatchers.IO) {
-            val screenshot = fileLayout.committed(snapshotId).screenshotFile
-            if (!screenshot.isFile || screenshot.lastModified() != screenshotModifiedAt) {
+            val screenshot = fileLayout.committed(snapshot.id).screenshotFile
+            if (!screenshot.isFile) return@withContext false
+            val matches = if (screenshotSha256 == null) {
+                screenshot.lastModified() == screenshotModifiedAt
+            } else {
+                screenshot.inputStream().use { it.screenshotDigest() } == screenshotSha256
+            }
+            if (!matches) return@withContext false
+            val current = snapshotDao.query().first().firstOrNull { it.id == snapshot.id }
+            if (current == snapshot.copy(githubAssetId = githubAssetId)) return@withContext true
+            if (current != snapshot || (!replaceExisting && snapshot.githubAssetId != null)) {
                 return@withContext false
             }
-            snapshotDao.markUploadedIfPending(snapshotId, githubAssetId) > 0
+            // Replace in a single write so a persistence failure leaves the previous link intact.
+            snapshotDao.updateGithubAssetId(snapshot.id, githubAssetId, snapshot.githubAssetId) > 0
         }
     }
+
+    /** Allocate an ID newer than persisted snapshots if wall time moves backward. */
+    suspend fun nextSnapshotId(nowMillis: Long = System.currentTimeMillis()): Long =
+        mutationMutex.withLock {
+            val latestPersistedId = withContext(Dispatchers.IO) {
+                snapshotDao.queryRecentIds(limit = 1).firstOrNull()
+            }
+            nextMonotonicSnapshotId(nowMillis, latestPersistedId)
+        }
 
     suspend fun queryRecentSnapshotIds(maxCount: Int): List<Long> =
         snapshotDao.queryRecentIds(maxCount.coerceIn(0, MAX_RECENT_SNAPSHOT_IDS))
@@ -197,6 +303,62 @@ open class SnapshotStore(
     }
 
 
+    /** Delete oldest local-only snapshots until both automatic-capture limits are met.
+     * The newest capture, unresolved filesystem mutations, active uploads, confirmed uploads
+     * pending local recovery and already uploaded snapshots are retained even over the limits.
+     */
+    suspend fun pruneUnuploadedSnapshots(maxCount: Int, maxBytes: Long): List<Long> {
+        require(maxCount >= 0)
+        require(maxBytes >= 0)
+        return mutationMutex.withLock {
+            withContext(NonCancellable + Dispatchers.IO) {
+                var snapshots = snapshotDao.query().first()
+                var totalBytes = snapshots.sumOf {
+                    fileLayout.committed(it.id).directory.recursiveLength()
+                }
+                if (snapshots.size <= maxCount && totalBytes <= maxBytes) return@withContext emptyList()
+                // Confirmation is journaled before the active archive can release its pin.
+                val pending = recoveryStore?.pendingSnapshotRecords().orEmpty()
+                val deletedIds = mutableListOf<Long>()
+                // IDs are monotonic, so this is the capture saved immediately before pruning.
+                val newestSnapshotId = snapshots.maxOfOrNull { it.id }
+                val pinnedIds = activeUploadArchives.values.toMutableSet()
+                // Recovery removes staged directories once their Room row disappears. Scan once
+                // under the mutation lock to protect every staged copy that recovery retained.
+                val root = fileLayout.rootDirectory
+                if (!Files.notExists(root.toPath(), NOFOLLOW_LINKS)) {
+                    root.snapshotEntries().mapNotNullTo(pinnedIds) { it.stagedDeleteId() }
+                }
+                val candidates = snapshots
+                    .filter { it.githubAssetId == null && it.id != newestSnapshotId && it.id !in pinnedIds }
+                    .sortedBy { it.id }
+                for (candidate in candidates) {
+                    if (snapshots.size <= maxCount && totalBytes <= maxBytes) break
+                    val current = snapshotDao.query().first().firstOrNull { it.id == candidate.id } ?: continue
+                    if (current.githubAssetId != null) continue
+                    val files = fileLayout.committed(current.id)
+                    if (files.hasUnresolvedScreenshotReplacement) continue
+                    if (pending.isNotEmpty() && matchingSnapshotRecovery(pending, current, files.screenshotFile) != null) continue
+                    val directory = files.directory
+                    val bytes = directory.recursiveLength()
+                    val staged = stageDeletion(directory)
+                    try {
+                        if (snapshotDao.delete(current) != 1) {
+                            throw IOException("Snapshot row changed during retention pruning")
+                        }
+                    } catch (e: Throwable) {
+                        rollbackDeletion(directory, staged, e)
+                        throw e
+                    }
+                    finishDeletion(staged)
+                    snapshots = snapshots.filterNot { it.id == current.id }
+                    totalBytes = (totalBytes - bytes).coerceAtLeast(0)
+                    deletedIds += current.id
+                }
+                deletedIds
+            }
+        }
+    }
     suspend fun delete(snapshot: Snapshot) {
         mutationMutex.withLock {
             currentCoroutineContext().ensureActive()
@@ -218,20 +380,18 @@ open class SnapshotStore(
         mutationMutex.withLock {
             withContext(Dispatchers.IO) {
                 val files = fileLayout.committed(snapshot.id)
-                val oldBitmap = BitmapFactory.decodeFile(files.screenshotFile.absolutePath)
-                    ?: return@withContext false
+                val oldBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(files.screenshotFile.absolutePath, oldBounds)
+                if (oldBounds.outWidth <= 0 || oldBounds.outHeight <= 0) return@withContext false
+                val newBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(newBytes, 0, newBytes.size, newBounds)
+                if (newBounds.outWidth <= 0 || newBounds.outHeight <= 0 ||
+                    oldBounds.outWidth != newBounds.outWidth || oldBounds.outHeight != newBounds.outHeight
+                ) {
+                    return@withContext false
+                }
                 val newBitmap = BitmapFactory.decodeByteArray(newBytes, 0, newBytes.size)
-                if (newBitmap == null) {
-                    oldBitmap.recycle()
-                    return@withContext false
-                }
-                val sameSize = oldBitmap.width == newBitmap.width &&
-                    oldBitmap.height == newBitmap.height
-                oldBitmap.recycle()
-                if (!sameSize) {
-                    newBitmap.recycle()
-                    return@withContext false
-                }
+                    ?: return@withContext false
                 val tempFile = files.directory.resolve(
                     ".${files.webpFile.name}.${System.nanoTime()}.tmp"
                 )
@@ -269,51 +429,75 @@ open class SnapshotStore(
 
     suspend fun createUploadArchive(snapshotId: Long): SnapshotUploadArchive =
         mutationMutex.withLock {
-            val screenshotModifiedAt = withContext(Dispatchers.IO) {
-                fileLayout.committed(snapshotId).screenshotFile.lastModified()
+            var createdFile: File? = null
+            try {
+                val archive = withContext(Dispatchers.IO) {
+                    val capturedAt = snapshotDao.queryCapturedAt(snapshotId)
+                    val screenshot = fileLayout.committed(snapshotId).screenshotFile
+                    val screenshotModifiedAt = screenshot.lastModified()
+                    val file = createArchiveLocked(snapshotId, capturedAt = capturedAt)
+                    // Keep the file reachable if cancellation wins while returning to the caller.
+                    createdFile = file
+                    // Bind recovery to the bytes actually sent, even if the local file changes later.
+                    val digest = ZipFile(file).use { zip ->
+                        val image = zip.getEntry(screenshot.name) ?: throw IOException("Missing archived screenshot")
+                        zip.getInputStream(image).use { it.screenshotDigest() }
+                    }
+                    SnapshotUploadArchive(file, screenshotModifiedAt, digest)
+                }
+                activeUploadArchives[archive.file] = snapshotId
+                archive
+            } catch (failure: Throwable) {
+                createdFile?.let { file ->
+                    try {
+                        deleteArchive(file)
+                    } catch (cleanupFailure: Exception) {
+                        if (cleanupFailure !== failure) failure.addSuppressed(cleanupFailure)
+                    }
+                }
+                throw failure
             }
-            SnapshotUploadArchive(
-                file = createArchiveLocked(snapshotId),
-                screenshotModifiedAt = screenshotModifiedAt,
-            )
         }
 
     suspend fun createArchive(
         snapshotId: Long,
         appId: String? = null,
         activityId: String? = null,
+        capturedAt: Long? = null,
     ): File =
         mutationMutex.withLock {
-            createArchiveLocked(snapshotId, appId, activityId)
+            createArchiveLocked(snapshotId, appId, activityId, capturedAt)
         }
 
     private suspend fun createArchiveLocked(
         snapshotId: Long,
         appId: String? = null,
         activityId: String? = null,
+        capturedAt: Long? = null,
     ): File =
         withContext(Dispatchers.IO) {
+            val sharedDir = sharedArchiveDirectory()
             val filename = if (appId != null) {
                 val appName = AppInfoRepository.appInfoMapFlow.value[appId]?.name
                     ?.filterNot { char -> char in "\\/:*?\"<>|" || char <= ' ' }
                 val stem = if (activityId != null) {
                     "${(appName ?: appId).take(20)}_${
                         activityId.split('.').last().take(40)
-                    }-${ExportFileNames.timestamp(snapshotId)}"
+                    }-${ExportFileNames.timestamp(capturedAt ?: snapshotId)}"
                 } else {
-                    "${(appName ?: appId).take(20)}-${ExportFileNames.timestamp(snapshotId)}"
+                    "${(appName ?: appId).take(20)}-${ExportFileNames.timestamp(capturedAt ?: snapshotId)}"
                 }
                 ExportFileNames.availableName(stem, "zip") { name ->
-                    FolderUtils.sharedDir.listFiles().orEmpty().any { directory ->
+                    sharedDir.listFiles().orEmpty().any { directory ->
                         directory.isDirectory && directory.name.startsWith("snapshot-") &&
                             directory.resolve(name).exists()
                     }
                 }
             } else {
-                "${snapshotId}.zip"
+                snapshotUploadArchiveFileName(snapshotId, capturedAt)
             }
             require(File(filename).name == filename) { UiStrings.archive_name_invalid }
-            val outputDirectory = FolderUtils.sharedDir.resolve(
+            val outputDirectory = sharedDir.resolve(
                 "snapshot-$snapshotId-${UUID.randomUUID()}"
             )
             if (!outputDirectory.mkdirs()) {
@@ -343,11 +527,19 @@ open class SnapshotStore(
 
     suspend fun deleteArchive(file: File) = withContext(NonCancellable + Dispatchers.IO) {
         val directory = file.parentFile ?: return@withContext
-        if (directory.parentFile != FolderUtils.sharedDir || !directory.name.startsWith("snapshot-")) {
+        if (directory.parentFile != sharedArchiveDirectory() || !directory.name.startsWith("snapshot-")) {
             return@withContext
         }
         if (directory.exists() && !directory.deleteRecursively()) {
             LogUtils.d("无法清理快照压缩目录", directory.absolutePath)
+        }
+    }
+
+    suspend fun releaseUploadArchive(file: File) = withContext(NonCancellable) {
+        try {
+            deleteArchive(file)
+        } finally {
+            mutationMutex.withLock { activeUploadArchives.remove(file) }
         }
     }
 
@@ -372,6 +564,7 @@ open class SnapshotStore(
                 publish = {
                     snapshotDao.insert(snapshot.toSnapshot())
                 },
+                syncDirectory = ::syncDirectory,
             )
         }
     }
@@ -401,6 +594,14 @@ open class SnapshotStore(
         if (staged != null && staged.exists() && !staged.deleteRecursively()) {
             LogUtils.d("无法清理已删除快照目录", staged.absolutePath)
         }
+    }
+
+    private fun File.recursiveLength(): Long {
+        if (Files.isSymbolicLink(toPath())) return 0
+        if (isFile) return length().coerceAtLeast(0)
+        if (!isDirectory) return 0
+        val children = listFiles() ?: throw IOException("Unable to list snapshot files")
+        return children.sumOf { it.recursiveLength() }
     }
 
     private fun syncDirectory(directory: File) {

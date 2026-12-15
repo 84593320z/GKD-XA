@@ -12,7 +12,7 @@ import org.gradle.api.tasks.TaskAction
 import org.w3c.dom.Element
 import javax.xml.parsers.DocumentBuilderFactory
 
-/** Single-language accessors keep shared presentation text usable without an Android Context. */
+/** Generate typed resource accessors, with default literals for callers before an Application attaches. */
 @CacheableTask
 abstract class GenerateUiStringsTask : DefaultTask() {
     @get:InputFile
@@ -33,6 +33,9 @@ abstract class GenerateUiStringsTask : DefaultTask() {
             appendLine("// Generated from res/values/strings.xml. Do not edit.")
             appendLine("package li.gkd.app.text")
             appendLine()
+            appendLine("import li.gkd.app.R")
+            appendLine("import li.gkd.app.UiStringResources")
+            appendLine()
             appendLine("object UiStrings {")
             for (index in 0 until nodes.length) {
                 val node = nodes.item(index) as Element
@@ -45,12 +48,12 @@ abstract class GenerateUiStringsTask : DefaultTask() {
                     Regex("%(\\d+)\\\$s").findAll(value).map { it.groupValues[1].toInt() }.distinct().sorted().toList()
                 val literal = quoteKotlin(value)
                 if (parameters.isEmpty()) {
-                    appendLine("    const val $name: String = $literal")
+                    appendLine("    val $name: String get() = UiStringResources.text(R.string.$name, $literal)")
                 } else {
                     require(parameters == (1..parameters.size).toList()) { "Non-contiguous arguments: $name" }
                     val args = parameters.joinToString { "arg$it: Any?" }
                     val values = parameters.joinToString { "arg$it" }
-                    appendLine("    fun $name($args): String = String.format(java.util.Locale.ROOT, $literal, $values)")
+                    appendLine("    fun $name($args): String = UiStringResources.format(R.string.$name, $literal, $values)")
                 }
             }
             appendLine("}")

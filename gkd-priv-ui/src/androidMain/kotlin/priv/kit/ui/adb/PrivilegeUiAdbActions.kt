@@ -5,6 +5,7 @@ import priv.kit.ui.adb.pairing.*
 import priv.kit.ui.runtime.*
 import priv.kit.ui.state.*
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.map
@@ -674,11 +675,17 @@ internal class PrivilegeUiAdbActions(
 
     private fun currentWirelessDebuggingStatus(): PrivilegeUiWirelessAdbStatus {
         if (!isPrivilegeUiWirelessAdbSupported()) return PrivilegeUiWirelessAdbStatus.OFF
-        return privilegeUiWirelessDebuggingStatus(
-            Privilege.createAdbManager(
-                adbDeviceName = store.currentAdbDeviceNameOverride(),
-            ).getWirelessDebuggingControlStatus().wirelessDebuggingEnabled,
-        )
+        return try {
+            privilegeUiWirelessDebuggingStatus(
+                Privilege.createAdbManager(
+                    adbDeviceName = store.currentAdbDeviceNameOverride(),
+                ).getWirelessDebuggingControlStatus().wirelessDebuggingEnabled,
+            )
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (_: Exception) {
+            PrivilegeUiWirelessAdbStatus.UNKNOWN
+        }
     }
 
     private fun activeTcpPortForWirelessAdbStart(adbDeviceName: String?): Int? {

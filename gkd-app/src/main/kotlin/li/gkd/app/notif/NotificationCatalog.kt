@@ -1,6 +1,7 @@
 package li.gkd.app.notif
 
 import android.app.Service
+import android.net.Uri
 import li.gkd.app.text.UiStrings
 import li.gkd.app.META
 import li.gkd.app.R
@@ -32,6 +33,7 @@ enum class PostedNotificationKey(
     val channel: AppNotificationChannel,
 ) {
     SnapshotSaved(id = 105, channel = AppNotificationChannel.Snapshot),
+    AiRuleReview(id = 109, channel = AppNotificationChannel.AiRuleReview),
 }
 
 sealed interface AppNotificationSpec {
@@ -44,6 +46,7 @@ sealed interface AppNotificationSpec {
     val ongoing: Boolean
     val autoCancel: Boolean
     val stopService: KClass<out Service>?
+    val notificationTag: String? get() = null
 }
 
 data class ForegroundNotification(
@@ -63,6 +66,9 @@ data class ForegroundNotification(
 
     context(service: Service)
     fun startForeground() = NotificationDispatcher.startForeground(service, this)
+
+    /** 服务已经前台运行后刷新通知内容，见 [NotificationDispatcher.update]。 */
+    fun update() = NotificationDispatcher.update(this)
 }
 
 data class PostedNotification(
@@ -73,6 +79,7 @@ data class PostedNotification(
     override val smallIcon: Int = R.drawable.ic_status,
     override val ongoing: Boolean = false,
     override val autoCancel: Boolean = true,
+    override val notificationTag: String? = null,
 ) : AppNotificationSpec {
     override val id: Int
         get() = key.id
@@ -95,6 +102,15 @@ object NotificationCatalog {
         title = title,
         text = text,
         uri = uri,
+    )
+
+    /**
+     * Generic foreground placeholder used before lifecycle callbacks run.
+     * Service callbacks replace it with their full notification using the same ID.
+     */
+    fun bootstrap(key: ForegroundNotificationKey) = ForegroundNotification(
+        key = key,
+        title = META.appName,
     )
 
     fun screenshot() = ForegroundNotification(
@@ -142,6 +158,25 @@ object NotificationCatalog {
             if (savedToDownloads) add(UiStrings.saved_to_downloads)
         }.joinToString(separator = " · ").takeIf { it.isNotEmpty() },
         uri = "gkd://page/2",
+    )
+
+    fun aiRuleReview(
+        appId: String,
+        firstGroupKey: Int,
+        groupCount: Int,
+    ) = PostedNotification(
+        key = PostedNotificationKey.AiRuleReview,
+        title = UiStrings.ai_rule_review_notification_title,
+        text = UiStrings.ai_rule_review_notification_text(appId, groupCount),
+        uri = Uri.Builder()
+            .scheme("gkd")
+            .authority("rules")
+            .appendPath("review")
+            .appendQueryParameter("appId", appId)
+            .appendQueryParameter("groupKey", firstGroupKey.toString())
+            .build()
+            .toString(),
+        notificationTag = "ai-rule-review:$appId:$firstGroupKey",
     )
 
     fun activity(text: String? = null) = ForegroundNotification(

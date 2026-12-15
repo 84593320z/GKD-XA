@@ -51,4 +51,43 @@ class SubsItemDaoTest {
             directory.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun legacyPublicHttpUpdateUrlSurvivesDatabaseRecreation() = runBlocking {
+        val directory = Files.createTempDirectory("subs-item-legacy-http")
+        try {
+            val databasePath = directory.resolve("test.db").toString()
+            val savedItem = SubsItem(
+                id = 8,
+                ctime = 11,
+                mtime = 22,
+                enable = true,
+                enableUpdate = true,
+                order = 4,
+                updateUrl = "http://rules.example/subs.json",
+            )
+
+            val firstDatabase = Room.databaseBuilder<AppDb>(databasePath)
+                .setDriver(BundledSQLiteDriver())
+                .setQueryCoroutineContext(Dispatchers.IO)
+                .build()
+            try {
+                firstDatabase.subsItemDao().upsert(savedItem)
+            } finally {
+                firstDatabase.close()
+            }
+
+            val reopenedDatabase = Room.databaseBuilder<AppDb>(databasePath)
+                .setDriver(BundledSQLiteDriver())
+                .setQueryCoroutineContext(Dispatchers.IO)
+                .build()
+            try {
+                assertEquals(savedItem, reopenedDatabase.subsItemDao().queryAll().single())
+            } finally {
+                reopenedDatabase.close()
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
 }

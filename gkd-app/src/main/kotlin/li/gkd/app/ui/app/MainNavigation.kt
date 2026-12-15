@@ -17,6 +17,8 @@ import li.gkd.app.feature.log.A11yEventLogRoute
 import li.gkd.app.ui.A11yScopeAppListPage
 import li.gkd.app.feature.settings.AboutPage
 import li.gkd.app.feature.settings.AboutRoute
+import li.gkd.app.feature.settings.LicensesPage
+import li.gkd.app.feature.settings.LicensesRoute
 import li.gkd.app.feature.log.ActionLogPage
 import li.gkd.app.feature.log.ActionLogRoute
 import li.gkd.app.feature.log.ActivityLogPage
@@ -81,6 +83,7 @@ private fun NavEntryBuilder.mainRoutes() {
     entry<HomeRoute> { HomePage() }
     entry<WorkModeRoute> { WorkModePage() }
     entry<AboutRoute> { AboutPage() }
+    entry<LicensesRoute> { LicensesPage() }
     entry<ActionToastRoute>(transition = NavTransitions.Modal) { ActionToastPage() }
     entry<NotificationTextRoute>(transition = NavTransitions.Modal) { NotificationTextPage() }
     entry<BlockA11ySetupRoute>(transition = NavTransitions.Modal) { BlockA11ySetupPage() }

@@ -89,7 +89,7 @@ fun SubsGlobalGroupListPage(route: SubsGlobalGroupListRoute) {
                 scope.launchUi {
                     vm.runBatchAction {
                         val action = when (enabled) {
-                            false -> UiStrings.action_close
+                            false -> UiStrings.action_disable
                             true -> UiStrings.action_enable
                             null -> UiStrings.setting_follow_default
                         }

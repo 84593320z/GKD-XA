@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import li.gkd.app.R
 import li.gkd.app.ui.style.GkShapes
 import li.gkd.app.util.TimeUtils.throttle
 import top.yukonga.miuix.kmp.layout.DialogDefaults
@@ -91,7 +93,7 @@ fun TextSearchListDialog(
                 }
                 if (filtered.isEmpty()) {
                     Text(
-                        text = "无匹配结果",
+                        text = stringResource(R.string.home_more_no_matches),
                         style = MiuixTheme.textStyles.body2,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
@@ -109,7 +111,9 @@ fun TextSearchListDialog(
                                 modifier = Modifier.semantics { selected = isSelected },
                                 insideMargin = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                                 role = if (selectedText != null) Role.RadioButton else Role.Button,
-                                onClickLabel = if (selectedText != null) "选择 $text" else null,
+                                onClickLabel = if (selectedText != null) {
+                                    stringResource(R.string.home_more_select_item, text)
+                                } else null,
                                 onClick = throttle {
                                     onDismiss()
                                     onClickItem()

@@ -7,9 +7,29 @@ import org.junit.Test
 import java.io.IOException
 import java.nio.file.Files
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 class ZipUtilsTest {
+    @Test
+    fun nestedBackupEntriesUsePortableZipPathsAndRoundTrip() {
+        val directory = Files.createTempDirectory("gkd-zip-roundtrip").toFile()
+        try {
+            val subscriptions = directory.resolve("subscription").apply { mkdir() }
+            subscriptions.resolve("42.json").writeText("{}")
+            val archive = directory.resolve("output.zip")
+            ZipUtils.zipFiles(listOf(subscriptions), archive)
+            ZipFile(archive).use { zip ->
+                assertEquals("subscription/42.json", zip.entries().asSequence().single().name)
+            }
+            val output = directory.resolve("restored")
+            ZipUtils.unzipFile(archive, output)
+            assertEquals("{}", output.resolve("subscription/42.json").readText())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun unzipRejectsEntryOutsideDestination() {
         val directory = Files.createTempDirectory("gkd-zip-path-test").toFile()

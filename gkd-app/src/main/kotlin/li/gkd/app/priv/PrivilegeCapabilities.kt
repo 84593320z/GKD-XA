@@ -5,9 +5,7 @@ import li.gkd.app.permission.AndroidPermissions
 import priv.kit.core.Privilege
 
 /**
- * 恢复自本地构建 APK（仓库 main 无此文件）。
- * 属性顺序来自 toString()/component1..4 的字节码顺序：
- * grantRuntimePermissions, injectEvents, writeSecureSettings, updateAppOps
+ * 特权服务提供的权限能力快照。
  */
 data class PrivilegeCapabilities(
     val grantRuntimePermissions: Boolean,

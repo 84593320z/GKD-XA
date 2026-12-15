@@ -28,6 +28,7 @@ import kotlinx.coroutines.withContext
 import li.gkd.app.data.subscription.SubscriptionAddStage
 import li.gkd.app.data.subscription.SubscriptionRepository
 import li.gkd.app.data.subscription.SubscriptionResult
+import li.gkd.app.data.subscription.SubscriptionUrlPolicy
 import li.gkd.app.text.UiStrings
 import li.gkd.app.ui.component.GkActionButton
 import li.gkd.app.ui.component.GkAlertDialog
@@ -48,7 +49,7 @@ private data class SubsLinkDialogRequest(
     val existingUrls: Set<String>,
     val value: String,
     val stage: SubscriptionAddStage? = null,
-    val error: String? = null,
+    val error: SubscriptionResult? = null,
 )
 
 private fun stageText(stage: SubscriptionAddStage): String = when (stage) {
@@ -92,6 +93,10 @@ class SubsLinkDialogState(
             complete(null)
             return
         }
+        if (SubscriptionUrlPolicy.isPublicHttpUrl(value)) {
+            requestFlow.value = request.copy(error = SubscriptionResult.Failure(SubscriptionResult.FailureReason.PublicHttp))
+            return
+        }
         if (value in request.existingUrls) {
             toast(UiStrings.subscription_duplicate_link)
             return
@@ -117,7 +122,7 @@ class SubsLinkDialogState(
                 result.message?.let { toast(it) }
                 complete(value)
             } else {
-                requestFlow.value = request.copy(stage = null, error = result.message)
+                requestFlow.value = request.copy(stage = null, error = result)
             }
         }
     }
@@ -229,7 +234,7 @@ class SubsLinkDialogState(
                                 Text(text = stageText(stage))
                             }
                         }
-                        currentRequest.error?.let { error ->
+                        currentRequest.error?.message?.let { error ->
                             Text(
                                 text = error,
                                 color = MiuixTheme.colorScheme.error,

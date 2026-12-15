@@ -26,6 +26,7 @@ object Db {
     val subsAppConfigDao get() = database.subsAppConfigDao()
     val appLastVisitDao get() = database.appLastVisitDao()
     val a11yEventLogDao get() = database.a11yEventLogDao()
+    val settingsRestoreDao get() = database.settingsRestoreDao()
 
     suspend fun <T> withTransaction(block: suspend () -> T): T =
         database.withWriteTransaction { block() }

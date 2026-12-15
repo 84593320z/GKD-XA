@@ -50,11 +50,13 @@ internal class DiagnosticBudget(
     }
 
     @OptIn(ExperimentalSerializationApi::class)
-    fun <T> writeJson(target: File, json: Json, serializer: SerializationStrategy<T>, value: T) {
+    fun <T> writeJson(target: File, json: Json, serializer: SerializationStrategy<T>, value: T): Boolean {
         // Check scalars/collections before JSON internals can grow an escaping buffer for a huge string.
         try { serializer.serialize(DiagnosticSizeEncoder(availableTextBytes, json.serializersModule), value) }
-        catch (_: DiagnosticLimitExceeded) { omit(); return }
+        catch (_: DiagnosticLimitExceeded) { omit(); return false }
+        val writtenBefore = writtenBytes
         writeProducedText(target) { json.encodeToStream(serializer, value, it) }
+        return writtenBytes > writtenBefore
     }
 
     inline fun <reified T> writeJson(target: File, json: Json, value: T) =

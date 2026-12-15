@@ -1,5 +1,6 @@
 package li.gkd.app.ui.share
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -22,6 +23,10 @@ data class LoadedSubscription(
     val value: RawSubscription,
     val updateError: Exception?,
 )
+
+internal class MissingSubscriptionException(private val id: Long) : IllegalStateException() {
+    override val message: String get() = UiStrings.subscription_missing_id(id)
+}
 
 class RequiredSubscription(
     private val id: Long,
@@ -47,7 +52,7 @@ class RequiredSubscription(
             Loadable.Failure(
                 snapshot.loadErrors[id]
                     ?: snapshot.updateErrors[id]
-                    ?: IllegalStateException(UiStrings.subscription_missing_id(id)),
+                    ?: MissingSubscriptionException(id),
             )
         }
     }
@@ -78,7 +83,10 @@ class RequiredSubscription(
             is Loadable.Ready -> initialValue?.let {
                 runCatching { it(current.value.value) }.fold(
                     onSuccess = { value -> Loadable.Ready(value) },
-                    onFailure = { error -> Loadable.Failure(error) },
+                    onFailure = { error ->
+                        if (error is CancellationException || error !is Exception) throw error
+                        Loadable.Failure(error)
+                    },
                 )
             } ?: Loadable.Loading
         }

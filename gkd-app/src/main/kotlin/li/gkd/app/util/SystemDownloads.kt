@@ -6,6 +6,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import androidx.annotation.RequiresApi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import li.gkd.app.text.UiStrings
@@ -34,18 +35,18 @@ object SystemDownloads {
         if (!downloadsDirectory.exists() && !downloadsDirectory.mkdirs()) {
             error(UiStrings.download_directory_create_failed)
         }
-        val destination = ExportFileNames.reserve(
-            downloadsDirectory,
-            source.nameWithoutExtension,
-            source.extension,
-        )
-        try {
-            source.copyTo(destination, overwrite = true)
-            return destination.name
-        } catch (e: Throwable) {
-            destination.delete()
+        return ExportFileNames.copyAndPublish(source, downloadsDirectory).name
+    }
+
+    internal fun publishMediaStoreFile(update: () -> Int) {
+        val updatedRows = try {
+            update()
+        } catch (e: CancellationException) {
             throw e
+        } catch (e: IllegalStateException) {
+            throw DownloadPublishException(e)
         }
+        ExportFileNames.requireMediaStorePublishSucceeded(updatedRows)
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
@@ -83,13 +84,13 @@ object SystemDownloads {
             } ?: error(UiStrings.download_file_open_failed)
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            publishMediaStoreFile { resolver.update(uri, values, null, null) }
             return runCatching {
                 resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
                     ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
             }.getOrNull() ?: displayName
         } catch (e: Throwable) {
-            resolver.delete(uri, null, null)
+            runCatching { resolver.delete(uri, null, null) }
             throw e
         }
     }

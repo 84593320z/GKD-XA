@@ -62,6 +62,7 @@ import li.gkd.app.ui.component.GkIcons
 import li.gkd.app.ui.component.GkModalBottomSheet
 import li.gkd.app.ui.component.GkRetainedSheet
 import li.gkd.app.ui.component.SheetRequest
+import li.gkd.app.ui.component.pendingSubscriptionName
 
 private data class SubsSheetSnapshot(
     val item: SubsItem,
@@ -111,7 +112,8 @@ class SubsSheetState {
                 show = show,
                 onDismissFinished = onDismissFinished,
             ) {
-                val showName = subscription?.name ?: UiStrings.subscription_id_description(subsItem.id)
+                val pendingName = pendingSubscriptionName(subsItem, subscription)
+                val showName = pendingName ?: subscription?.name ?: UiStrings.subscription_id_description(subsItem.id)
                 Column(
                     modifier = Modifier
                         .align(Alignment.CenterHorizontally)
@@ -131,7 +133,7 @@ class SubsSheetState {
                             text = showName,
                             style = MiuixTheme.textStyles.title3,
                         )
-                        if (subscription != null) {
+                        if (subscription != null && pendingName == null) {
                             val timeStr = formatTimeAgo(subsItem.mtime)
                             val timeTooltipState = rememberTooltipState()
                             val timeTooltipScope = rememberCoroutineScope()
@@ -252,10 +254,6 @@ class SubsSheetState {
                                     insideMargin = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                                     onClickLabel = UiStrings.subscription_link_edit,
                                     onClick = throttle {
-                                        if (SubscriptionRepository.isBusy) {
-                                            toast(UiStrings.subscription_refresh_wait_compact)
-                                            return@throttle
-                                        }
                                         scope.launchUi {
                                             val url = mainVm.subsLinkDialog.request(
                                                 initialValue = updateUrl,
@@ -350,7 +348,7 @@ class SubsSheetState {
                                 onClick = throttle {
                                     mainVm.confirmDelete(
                                         title = UiStrings.subscription_delete,
-                                        text = UiStrings.delete_named_confirmation(subscription?.name ?: subsItem.id),
+                                        text = UiStrings.delete_named_confirmation(showName),
                                         targets = { setOf(DeletionTarget.Subscription(subsItem.id)) },
                                         dismiss = dismiss,
                                     ) {

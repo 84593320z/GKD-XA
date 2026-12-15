@@ -59,7 +59,22 @@ class AiTransportTest {
                 try {
                     AiTransport(client, AiResponseLimits(deadlineMillis = 2000, idleMillis = 5000)).post(server.config, "{}")
                     fail("deadline must expire")
-                } catch (_: TimeoutCancellationException) {
+                } catch (e: SocketTimeoutException) {
+                    assertEquals("AI request deadline exceeded", e.message)
+                    assertTrue(server.disconnected.await(3, TimeUnit.SECONDS))
+                }
+            }
+        }
+    }
+
+    @Test fun idleDeadlineIsReportedAsNetworkTimeoutAndCancelsResponse() = runBlocking {
+        StreamingServer(": waiting\n\n").use { server ->
+            HttpClient(OkHttp).use { client ->
+                try {
+                    AiTransport(client, AiResponseLimits(deadlineMillis = 5000, idleMillis = 200)).post(server.config, "{}")
+                    fail("idle deadline must expire")
+                } catch (e: SocketTimeoutException) {
+                    assertEquals("AI response idle timeout", e.message)
                     assertTrue(server.disconnected.await(3, TimeUnit.SECONDS))
                 }
             }

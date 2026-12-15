@@ -58,12 +58,70 @@ class AppDbMigrationTest {
     }
 
     @Test
-    fun everyExportedSchemaMigratesToVersion16() = runBlocking {
+    fun everyExportedSchemaMigratesToVersion18() = runBlocking {
         // Protects the persisted schema compatibility contract for every released version.
-        for (startVersion in 1 until 16) {
+        for (startVersion in 1 until 18) {
             val helper = migrationHelper("all-migrations-$startVersion.db")
             helper.createDatabase(startVersion).close()
-            helper.runMigrationsAndValidate(16, listOf(Migration14To15)).close()
+            helper.runMigrationsAndValidate(18, listOf(Migration14To15)).close()
+        }
+    }
+
+    @Test
+    fun settingsRestoreProofCommitsWithSubscriptionsAndSurvivesReopen() = runBlocking {
+        val name = "settings-restore.db"
+        val helper = migrationHelper(name)
+        helper.createDatabase(17).use {
+            it.execSQL("INSERT INTO subs_item VALUES (7, 1, 2, 1, 1, 0, NULL)")
+        }
+        helper.runMigrationsAndValidate(18, listOf(Migration14To15)).close()
+        val proof = PendingSettingsRestore("settings-file-digests")
+        val database = openDatabase(name)
+        try {
+            val dao = database.settingsRestoreDao()
+            assertEquals(null, dao.pending())
+            assertEquals(7L, database.subsItemDao().queryAll().single().id)
+            val rolledBack = runCatching {
+                database.withWriteTransaction {
+                    dao.insert(proof)
+                    database.subsItemDao().deleteById(7)
+                    error("rollback")
+                }
+            }.exceptionOrNull()
+            assertEquals("rollback", rolledBack?.message)
+            assertEquals(null, dao.pending())
+            assertEquals(7L, database.subsItemDao().queryAll().single().id)
+            database.withWriteTransaction {
+                dao.insert(proof)
+                database.subsItemDao().deleteById(7)
+            }
+        } finally {
+            database.close()
+        }
+        val reopened = openDatabase(name)
+        try {
+            val dao = reopened.settingsRestoreDao()
+            assertTrue(reopened.subsItemDao().queryAll().isEmpty())
+            assertEquals(proof, dao.pending())
+            assertTrue(runCatching { dao.insert(PendingSettingsRestore("different")) }.isFailure)
+            assertEquals(0, dao.finish("different"))
+            assertEquals(proof, dao.pending())
+            assertEquals(1, dao.finish(proof.manifest))
+            assertEquals(null, dao.pending())
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun migration16To17AddsNullableCaptureTimeAndPreservesSnapshots() = runBlocking {
+        val helper = migrationHelper("snapshot-capture-time.db")
+        helper.createDatabase(16).use { connection ->
+            connection.execSQL("INSERT INTO snapshot (id, app_id, activity_id, screen_height, screen_width, is_landscape, github_asset_id) VALUES (9001, 'sample.app', 'sample.Activity', 1920, 1080, 0, 42)")
+        }
+        helper.runMigrationsAndValidate(17, listOf(Migration14To15)).use { connection ->
+            assertEquals("sample.app", connection.queryText("SELECT app_id FROM snapshot WHERE id = 9001"))
+            assertEquals(1L, connection.queryLong("SELECT captured_at IS NULL FROM snapshot WHERE id = 9001"))
         }
     }
 
