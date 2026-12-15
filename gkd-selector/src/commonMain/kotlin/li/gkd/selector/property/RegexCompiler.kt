@@ -10,20 +10,99 @@ internal sealed interface RegexCompileResult {
     ) : RegexCompileResult
 }
 
+internal const val MAX_REGEX_INPUT_LENGTH = 4_096
+private const val MAX_REGEX_PATTERN_LENGTH = 65_536
+// Bound backtracking from independent repetitions on JVM regex engines.
+private const val MAX_REGEX_QUANTIFIERS = 2
+
 private const val SIMPLE_REGEX_PREFIX = "(?is)"
 private const val SIMPLE_REGEX_WILDCARD_PREFIX = "(?is).*"
 private const val SIMPLE_REGEX_WILDCARD_SUFFIX = ".*"
 private const val REGEX_SPECIAL_CHARS = "\\^$.?*|+()[]{}"
 
+// Inline x changes how whitespace, # and even brackets are lexed. JVM, ICU and
+// wasm disagree on the details, so do not try to strip comments before scanning.
+private fun String.enablesRegexComments(flagsStart: Int): Boolean {
+    if (getOrNull(flagsStart) == '#') return true // ICU (?#...)
+    var index = flagsStart
+    while (index < length && this[index].isLetter()) {
+        if (this[index++] == 'x') return true
+    }
+    return false
+}
+
+private fun String.regexSafetyError(): String? {
+    val groupComplexity = mutableListOf(false)
+    var inClass = false
+    var closedComplex = false
+    var quantifierCount = 0
+    var index = 0
+    while (index < length) {
+        val c = this[index++]
+        when {
+            c == '\\' -> {
+                val escaped = getOrNull(index++) ?: break
+                if (!inClass && (escaped.isDigit() || escaped == 'k')) {
+                    return "Regex backreferences are not supported"
+                }
+                // Quoted brackets are literals and must not hide later operators.
+                if (escaped == 'Q') {
+                    val end = indexOf("\\E", index)
+                    index = if (end < 0) length else end + 2
+                } else if (escaped == 'c') {
+                    // A control escape consumes the following character too.
+                    index++
+                }
+            }
+            inClass -> if (c == ']') inClass = false
+            c == '[' -> inClass = true
+            c == '(' -> {
+                if (getOrNull(index) == '?') {
+                    index++
+                    if (enablesRegexComments(index)) return "Regex comments mode is not supported"
+                }
+                groupComplexity.add(false)
+                closedComplex = false
+            }
+            c == '|' -> if (groupComplexity.size > 1) groupComplexity[groupComplexity.lastIndex] = true
+            c == ')' -> if (groupComplexity.size > 1) {
+                closedComplex = groupComplexity.removeAt(groupComplexity.lastIndex)
+                if (closedComplex) groupComplexity[groupComplexity.lastIndex] = true
+            }
+            c == '*' || c == '+' || c == '?' || c == '{' -> {
+                if (groupComplexity.last() || closedComplex) return "Nested regex quantifiers are not supported"
+                quantifierCount++
+                if (quantifierCount > MAX_REGEX_QUANTIFIERS) return "Too many regex quantifiers"
+                if (groupComplexity.size > 1) groupComplexity[groupComplexity.lastIndex] = true
+                closedComplex = false
+            }
+            else -> closedComplex = false
+        }
+    }
+    return null
+}
+
 internal fun String.compileRegex(): RegexCompileResult {
-    val platformRegex = compilePlatformRegex()
+    if (length > MAX_REGEX_PATTERN_LENGTH) return RegexCompileResult.Failure("Regex pattern is too long")
     val simpleRegex = parseSimpleRegex()
+    if (simpleRegex == null) {
+        regexSafetyError()?.let { return RegexCompileResult.Failure(it) }
+    }
+    val platformRegex = compilePlatformRegex()
+
     if (simpleRegex == null || platformRegex !is RegexCompileResult.Success) {
-        return platformRegex
+        return when (platformRegex) {
+            is RegexCompileResult.Success -> RegexCompileResult.Success { input ->
+                input.length <= MAX_REGEX_INPUT_LENGTH && platformRegex.matches(input)
+            }
+            is RegexCompileResult.Failure -> platformRegex
+        }
     }
 
     return RegexCompileResult.Success { input ->
-        when (simpleRegex.match(input)) {
+        if (input.length > MAX_REGEX_INPUT_LENGTH) {
+            false
+        } else when (simpleRegex.match(input)) {
             SimpleRegexMatch.Matched -> true
             SimpleRegexMatch.NotMatched -> false
             SimpleRegexMatch.Unknown -> platformRegex.matches(input)

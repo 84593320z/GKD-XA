@@ -34,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -45,6 +46,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import li.gkd.app.MainActivity
 import li.gkd.app.MainViewModel
+import li.gkd.app.R
 import li.gkd.app.permission.PermissionStates
 import li.gkd.app.priv.privilegeContextFlow
 import li.gkd.app.service.StatusService
@@ -76,6 +78,7 @@ import li.gkd.app.ui.component.TextMenu
 import li.gkd.app.ui.component.TextSwitch
 import li.gkd.app.ui.component.autoFocus
 import li.gkd.app.ui.component.effect.isRuntimeShaderSupported
+import li.gkd.app.ui.component.effect.rememberMiuixBlurEnabled
 import li.gkd.app.ui.component.useScrollBehaviorState
 import li.gkd.app.ui.share.launchUi
 import li.gkd.app.ui.share.launchUiAction
@@ -86,7 +89,10 @@ import li.gkd.app.ui.style.iconTextSize
 import li.gkd.app.ui.style.itemHorizontalPadding
 import li.gkd.app.ui.style.lineHeightDp
 import li.gkd.app.text.UiStrings
+
 import li.gkd.app.util.ActionTipStyleOption
+import li.gkd.app.util.MiuixBlurModeOption
+
 import li.gkd.app.util.ActionTipLiveDurationOption
 import li.gkd.app.util.AndroidTarget
 import li.gkd.app.util.DarkThemeOption
@@ -107,6 +113,8 @@ import top.yukonga.miuix.kmp.theme.LocalContentColor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val ZIP_MIME_TYPE = "application/zip"
+
+
 
 @Composable
 fun useSettingsPage(): ScaffoldExt {
@@ -130,16 +138,16 @@ fun useSettingsPage(): ScaffoldExt {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(text = "触发提示")
+                    Text(text = stringResource(R.string.action_toast))
                     PerfIconButton(
                         imageVector = PerfIcon.HelpOutline,
-                        contentDescription = "文案规则",
-                        onClickLabel = "打开文案规则弹窗",
+                        contentDescription = stringResource(R.string.settings_template_rules),
+                        onClickLabel = stringResource(R.string.settings_template_rules_open),
                         onClick = throttle {
                             scope.launchUi {
                                 mainVm.dialogRequests.showMessage(
-                                    title = "文案规则",
-                                    text = $$"触发文案支持变量替换，规则如下\n${1} 子规则名称\n${2} 规则名称\n${3} 触发次数\n\n示例模板\n${1}/${2}/${3}\n\n替换结果\n子规则a/规则A/3",
+                                    title = UiStrings.settings_template_rules,
+                                    text = UiStrings.action_toast_template_help,
                                 )
                             }
                         },
@@ -153,8 +161,8 @@ fun useSettingsPage(): ScaffoldExt {
                         onValueChange = {
                             value = it.take(maxCharLen)
                         },
-                        label = "提示内容",
-                        placeholder = "请输入提示内容",
+                        label = stringResource(R.string.action_toast_body_label),
+                        placeholder = stringResource(R.string.toast_text_input_hint),
                         modifier = Modifier
                             .fillMaxWidth()
                             .autoFocus(),
@@ -169,12 +177,12 @@ fun useSettingsPage(): ScaffoldExt {
             onDismissRequest = { showToastInputDlg = false },
             confirmButton = {
                 TextButton(
-                    text = "确认",
+                    text = stringResource(R.string.action_confirm),
                     enabled = value.isNotEmpty(),
                     onClick = {
                         if (value != storeFlow.value.actionToast) {
                             AppStore.updateSettings { it.copy(actionToast = value) }
-                            toast("更新成功")
+                            toast(UiStrings.update_success)
                         }
                         showToastInputDlg = false
                     },
@@ -184,7 +192,7 @@ fun useSettingsPage(): ScaffoldExt {
             },
             dismissButton = {
                 TextButton(
-                    text = "取消",
+                    text = stringResource(R.string.action_cancel),
                     onClick = { showToastInputDlg = false },
                     modifier = Modifier.weight(1f),
                 )
@@ -205,16 +213,16 @@ fun useSettingsPage(): ScaffoldExt {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(text = "通知文案")
+                    Text(text = stringResource(R.string.notification_text))
                     PerfIconButton(
                         imageVector = PerfIcon.HelpOutline,
-                        contentDescription = "文案规则",
-                        onClickLabel = "打开文案规则弹窗",
+                        contentDescription = stringResource(R.string.settings_template_rules),
+                        onClickLabel = stringResource(R.string.settings_template_rules_open),
                         onClick = throttle {
                             scope.launchUi {
                                 mainVm.dialogRequests.showMessage(
-                                    title = "文案规则",
-                                    text = $$"通知文案支持变量替换，规则如下\n${i} 全局规则数\n${k} 应用数\n${u} 应用规则数\n${n} 触发次数\n\n示例模板\n${i}全局/${k}应用/${u}规则/${n}触发\n\n替换结果\n0全局/1应用/2规则/3触发",
+                                    title = UiStrings.settings_template_rules,
+                                    text = UiStrings.notification_template_help,
                                 )
                             }
                         },
@@ -234,7 +242,7 @@ fun useSettingsPage(): ScaffoldExt {
                             titleValue = (if (it.length > titleMaxLen) it.take(titleMaxLen) else it)
                                 .filter { c -> c !in "\n\r" }
                         },
-                        label = "主标题",
+                        label = stringResource(R.string.notification_title_label),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -248,7 +256,7 @@ fun useSettingsPage(): ScaffoldExt {
                         onValueChange = {
                             textValue = if (it.length > textMaxLen) it.take(textMaxLen) else it
                         },
-                        label = "副标题",
+                        label = stringResource(R.string.notification_subtitle_label),
                         maxLines = 4,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -264,11 +272,11 @@ fun useSettingsPage(): ScaffoldExt {
             onDismissRequest = { showNotifTextInputDlg = false },
             confirmButton = {
                 TextButton(
-                    text = "确认",
+                    text = stringResource(R.string.action_confirm),
                     onClick = {
                         // 只更新文案，不改变「通知文案」开关状态（与旧版一致）
                         if (vm.saveNotificationText(store.useCustomNotifText, titleValue, textValue)) {
-                            toast("更新成功")
+                            toast(UiStrings.update_success)
                         }
                         showNotifTextInputDlg = false
                     },
@@ -278,7 +286,7 @@ fun useSettingsPage(): ScaffoldExt {
             },
             dismissButton = {
                 TextButton(
-                    text = "取消",
+                    text = stringResource(R.string.action_cancel),
                     onClick = { showNotifTextInputDlg = false },
                     modifier = Modifier.weight(1f),
                 )
@@ -298,17 +306,17 @@ fun useSettingsPage(): ScaffoldExt {
         TextListDialog(
             onDismiss = { showBackupDlg = false },
             textList = listOf(
-                "导入备份" to {
+                stringResource(R.string.backup_import_label) to {
                     actionScope.launchUi {
                         val uri = mainVm.activityResults.openDocument(ZIP_MIME_TYPE)
                         if (uri == null) {
                             toast(UiStrings.file_not_selected)
                             return@launchUi
                         }
-                        vm.importBackup(uri)
+                        mainVm.importBackup(uri)
                     }
                 },
-                "导出备份" to {
+                stringResource(R.string.backup_export) to {
                     showBackupDlg = false
                     showExportBackupDlg = true
                 },
@@ -319,21 +327,31 @@ fun useSettingsPage(): ScaffoldExt {
         TextListDialog(
             onDismiss = { showExportBackupDlg = false },
             textList = listOf(
-                "分享到其他应用" to {
+                stringResource(R.string.backup_share_to_app) to {
                     actionScope.launchUi {
-                        if (!mainVm.dialogRequests.confirm(title = "确认分享完整备份", text = "完整备份包含 AI 服务商凭据和 API Key；分享或保存前请确认文件去向安全。", confirmText = "继续分享")) return@launchUi
+                        if (!mainVm.dialogRequests.confirm(
+                                title = UiStrings.backup_share_full_confirm,
+                                text = UiStrings.backup_full_credentials_warning,
+                                confirmText = UiStrings.backup_share_continue,
+                            )
+                        ) return@launchUi
                         val file = vm.exportBackup()
-                        context.shareFile(file, "分享备份文件")
+                        MainActivity.awaitCurrentResumed().shareFile(file, UiStrings.backup_share)
                     }
                 },
-                "保存到下载" to {
+                stringResource(R.string.action_save_to_downloads) to {
                     actionScope.launchUi {
-                        if (!mainVm.dialogRequests.confirm(title = "确认保存完整备份", text = "完整备份包含 AI 服务商凭据和 API Key；分享或保存前请确认文件去向安全。", confirmText = "继续保存")) return@launchUi
-                        FolderUtils.withTemporaryZip(
+                        if (!mainVm.dialogRequests.confirm(
+                                title = UiStrings.backup_save_full_confirm,
+                                text = UiStrings.backup_full_credentials_warning,
+                                confirmText = UiStrings.backup_save_continue,
+                            )
+                        ) return@launchUi
+                        FolderUtils.saveBackupToDownloads(
                             create = vm::exportBackup,
                             delete = FolderUtils::deleteSharedFile,
                         ) { file ->
-                            context.saveFileToDownloads(file)
+                            MainActivity.awaitCurrentResumed().saveFileToDownloads(file)
                         }
                     }
                 },
@@ -352,7 +370,7 @@ fun useSettingsPage(): ScaffoldExt {
         modifier = Modifier.nestedScroll(miuixScrollBehavior.nestedScrollConnection),
         topBar = {
             PerfTopAppBar(
-                titleText = BottomNavItem.Settings.label,
+                titleText = stringResource(R.string.settings_title),
                 miuixScrollBehavior = miuixScrollBehavior,
             )
         },
@@ -363,7 +381,7 @@ fun useSettingsPage(): ScaffoldExt {
                 .padding(contentPadding)
         ) {
 
-            PreferenceGroup(title = "常规", showTop = false) {
+            PreferenceGroup(title = stringResource(R.string.settings_general), showTop = false) {
                 var showToastSettingsDlg by rememberSaveable { mutableStateOf(false) }
                 var showLiveDurationDlg by rememberSaveable { mutableStateOf(false) }
                 if (showLiveDurationDlg) {
@@ -373,7 +391,7 @@ fun useSettingsPage(): ScaffoldExt {
                         parsedSec in ActionTipNotif.MIN_DURATION_SEC..ActionTipNotif.MAX_DURATION_SEC
                     PerfAlertDialog(
                         properties = DialogProperties(dismissOnClickOutside = false),
-                        title = { Text(text = "实时通知存在时间") },
+                        title = { Text(text = stringResource(R.string.action_tip_live_duration_title)) },
                         text = {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 TextField(
@@ -381,14 +399,18 @@ fun useSettingsPage(): ScaffoldExt {
                                     onValueChange = { newValue ->
                                         value = newValue.filter(Char::isDigit).take(3)
                                     },
-                                    label = "秒数（${ActionTipNotif.MIN_DURATION_SEC}-${ActionTipNotif.MAX_DURATION_SEC}）",
+                                    label = stringResource(
+                                        R.string.action_tip_duration_bounds,
+                                        ActionTipNotif.MIN_DURATION_SEC,
+                                        ActionTipNotif.MAX_DURATION_SEC,
+                                    ),
                                     useLabelAsPlaceholder = true,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .autoFocus(),
                                 )
                                 Text(
-                                    text = "到期后自动取消通知；常用 3 / 5 / 8 / 15 / 30 / 60",
+                                    text = stringResource(R.string.action_tip_duration_hint),
                                     modifier = Modifier.padding(top = 8.dp),
                                     style = MiuixTheme.textStyles.body2,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -398,14 +420,14 @@ fun useSettingsPage(): ScaffoldExt {
                         onDismissRequest = { showLiveDurationDlg = false },
                         confirmButton = {
                             TextButton(
-                                text = "确认",
+                                text = stringResource(R.string.action_confirm),
                                 enabled = validSec,
                                 onClick = {
                                     if (parsedSec != null && parsedSec != store.resolveActionTipLiveDurationSec()) {
                                         AppStore.updateSettings {
                                             it.copy(actionTipLiveDurationSec = parsedSec)
                                         }
-                                        toast("已设置为 ${parsedSec} 秒")
+                                        toast(UiStrings.action_tip_duration_set(parsedSec))
                                     }
                                     showLiveDurationDlg = false
                                 },
@@ -415,7 +437,7 @@ fun useSettingsPage(): ScaffoldExt {
                         },
                         dismissButton = {
                             TextButton(
-                                text = "取消",
+                                text = stringResource(R.string.action_cancel),
                                 onClick = { showLiveDurationDlg = false },
                                 modifier = Modifier.weight(1f),
                             )
@@ -423,18 +445,18 @@ fun useSettingsPage(): ScaffoldExt {
                     )
                 }
                 TextSwitch(
-                    title = "触发提示",
+                    title = stringResource(R.string.action_toast),
                     subtitle = store.actionToast,
                     checked = store.toastWhenClick,
-                    onClickLabel = "打开触发提示弹窗",
+                    onClickLabel = stringResource(R.string.action_toast_dialog_open),
                     onClick = {
                         showToastInputDlg = true
                     },
                     suffixIcon = {
                         PerfIconButton(
                             imageVector = PerfIcon.PageInfo,
-                            contentDescription = "提示设置",
-                            onClickLabel = "打开提示设置弹窗",
+                            contentDescription = stringResource(R.string.toast_settings),
+                            onClickLabel = stringResource(R.string.toast_settings_dialog_open),
                             onClick = { showToastSettingsDlg = !showToastSettingsDlg },
                             tint = if (showToastSettingsDlg) MiuixTheme.colorScheme.primary else LocalContentColor.current,
                         )
@@ -452,7 +474,7 @@ fun useSettingsPage(): ScaffoldExt {
                             .background(MiuixTheme.colorScheme.surfaceContainerHigh),
                     ) {
                         TextMenu(
-                            title = "提示样式",
+                            title = stringResource(R.string.toast_style),
                             option = store.resolveActionTipStyle(),
                             onOptionChange = { option ->
                                 val style = option as ActionTipStyleOption
@@ -466,7 +488,7 @@ fun useSettingsPage(): ScaffoldExt {
                         )
                         if (store.resolveActionTipStyle() == ActionTipStyleOption.LiveNotif) {
                             TextMenu(
-                                title = "存在时间",
+                                title = stringResource(R.string.action_tip_duration),
                                 option = ActionTipLiveDurationOption.resolve(
                                     store.resolveActionTipLiveDurationSec(),
                                 ),
@@ -479,40 +501,40 @@ fun useSettingsPage(): ScaffoldExt {
                                 },
                             )
                             SettingItem(
-                                title = "自定义存在时间",
-                                subtitle = "当前 ${ActionTipLiveDurationOption.labelOf(store.resolveActionTipLiveDurationSec())}，可输入 ${ActionTipNotif.MIN_DURATION_SEC}-${ActionTipNotif.MAX_DURATION_SEC} 秒",
+                                title = stringResource(R.string.action_tip_custom_duration),
+                                subtitle = stringResource(
+                                    R.string.action_tip_duration_current,
+                                    stringResource(R.string.action_tip_duration_seconds, store.resolveActionTipLiveDurationSec()),
+                                    ActionTipNotif.MIN_DURATION_SEC,
+                                    ActionTipNotif.MAX_DURATION_SEC,
+                                ),
                                 onClick = { showLiveDurationDlg = true },
                             )
                         }
                         SettingItem(
-                            title = "样式说明",
-                            subtitle = "悬浮窗 / Toast / Google Live Update 实时通知；可进入系统开关页",
+                            title = stringResource(R.string.action_tip_style_guide),
+                            subtitle = stringResource(R.string.action_tip_style_guide_summary),
                             onClick = {
                                 scope.launchUi {
                                     mainVm.dialogRequests.showMessage(
-                                        title = "提示样式说明",
-                                        text = "• 悬浮窗：无障碍/悬浮窗绘制，兼容最好\n" +
-                                            "• 系统 Toast：受系统频率限制，高触发规则可能不显示\n" +
-                                            "• 实时通知：同一条通知同时适配\n" +
-                                            "  - ColorOS：Google Live Update → 流体云\n" +
-                                            "  - HyperOS：miui.focus 模板 → 超级岛\n" +
-                                            "  请在系统通知设置中开启「实时更新/流体云」或焦点通知相关开关。",
+                                        title = UiStrings.action_tip_style_guide_title,
+                                        text = UiStrings.action_tip_style_guide_body,
                                     )
                                 }
                             },
                         )
                         SettingItem(
-                            title = "实时更新系统开关",
-                            subtitle = "打开系统里本应用的 Live Updates / 实时更新设置",
+                            title = stringResource(R.string.action_tip_live_settings),
+                            subtitle = stringResource(R.string.action_tip_live_settings_summary),
                             onClick = throttle {
                                 if (!ActionTipNotif.openPromotedSettings()) {
-                                    toast("当前系统无此设置页")
+                                    toast(UiStrings.action_tip_live_settings_unavailable)
                                 }
                             },
                         )
                         SettingItem(
-                            title = "发送测试通知",
-                            subtitle = "应用内不会上岛，请下拉通知栏查看是否存在实时通知",
+                            title = stringResource(R.string.action_tip_test_send),
+                            subtitle = stringResource(R.string.action_tip_test_summary),
                             onClick = throttle {
                                 scope.launchUi {
                                     if (store.resolveActionTipStyle() == ActionTipStyleOption.LiveNotif) {
@@ -522,30 +544,30 @@ fun useSettingsPage(): ScaffoldExt {
                                         ) return@launchUi
                                     }
                                     val sample = ActionToastTemplate.render(
-                                        store.actionToast, "子规则", "规则组", 1L
+                                        store.actionToast, UiStrings.action_tip_sample_rule, UiStrings.action_tip_sample_group, 1L
                                     )
                                     val result = showActionTip(sample)
                                     if (result != null) {
-                                        toast("已发送；应用内不会上岛，请在通知栏查看是否存在实时通知")
+                                        toast(UiStrings.action_tip_test_live_sent)
                                         if (result.canPostPromoted == false) {
                                             ActionTipNotif.openPromotedSettings()
                                         }
                                     } else {
-                                        toast("已发送测试提示")
+                                        toast(UiStrings.action_tip_test_sent)
                                     }
                                 }
                             },
                         )
                         TextSwitch(
-                            title = "轨迹提示",
-                            subtitle = "显示触发位置信息",
+                            title = stringResource(R.string.track_overlay),
+                            subtitle = stringResource(R.string.track_overlay_location_hint),
                             checked = TrackService.isRunning.collectAsStateWithLifecycle().value,
                             onCheckedChange = vm.scope.launchUiAction<Boolean> { enabled ->
                                 if (enabled) {
                                     if (!mainVm.dialogRequests.confirm(
-                                            title = "使用须知",
-                                            text = "开启「轨迹提示」后点击或滑动后会在屏幕上使用悬浮窗绘制轨迹（一段时间后消失），如果新触摸事件恰好在悬浮窗区域内，可能会被目标应用拒绝，从而导致点击或滑动无响应",
-                                            confirmText = "继续",
+                                            title = UiStrings.usage_notice,
+                                            text = UiStrings.track_overlay_usage_description,
+                                            confirmText = UiStrings.action_continue,
                                         )
                                     ) return@launchUiAction
                                     if (!mainVm.permissionRequests.ensurePermissions(
@@ -562,14 +584,14 @@ fun useSettingsPage(): ScaffoldExt {
                 }
 
                 TextSwitch(
-                    title = "通知文案",
+                    title = stringResource(R.string.notification_text),
                     subtitle = notificationTextSubtitle(
                         useCustomText = store.useCustomNotifText,
                         customTitle = store.customNotifTitle,
                         customText = store.customNotifText,
                     ),
                     checked = store.useCustomNotifText,
-                    onClickLabel = "打开修改通知文案弹窗",
+                    onClickLabel = stringResource(R.string.notification_text_edit_open),
                     onClick = { showNotifTextInputDlg = true },
                     suffixIcon = {
                         GkIcon(
@@ -583,15 +605,15 @@ fun useSettingsPage(): ScaffoldExt {
                     })
 
                 TextSwitch(
-                    title = "后台隐藏",
-                    subtitle = "在「最近任务」隐藏卡片",
+                    title = stringResource(R.string.hide_from_recents),
+                    subtitle = stringResource(R.string.hide_from_recents_description),
                     checked = store.excludeFromRecents,
                     onCheckedChange = vm.scope.launchUiAction<Boolean> { enabled ->
                         if (enabled) {
                             if (!mainVm.dialogRequests.confirm(
-                                title = "后台隐藏",
-                                text = "隐藏卡片后可能导致部分设备无法给任务卡片加锁后台，建议先加锁后再隐藏，若已加锁或没有锁后台机制请继续",
-                                confirmText = "继续",
+                                title = UiStrings.hide_from_recents,
+                                text = UiStrings.hide_from_recents_warning,
+                                confirmText = UiStrings.action_continue,
                             )) return@launchUiAction
                         }
                         AppStore.updateSettings { s -> s.copy(excludeFromRecents = enabled) }
@@ -603,10 +625,10 @@ fun useSettingsPage(): ScaffoldExt {
                     .stateIn(scope, SharingStarted.Eagerly, storeFlow.value.enableBlockA11yAppList)
             }.collectAsStateWithLifecycle()
             val privilegeOk = privilegeContextFlow.collectAsStateWithLifecycle().value != null
-            PreferenceGroup(title = "无障碍") {
+            PreferenceGroup(title = stringResource(R.string.a11y_label)) {
                 TextSwitch(
-                    title = "局部关闭",
-                    subtitle = "白名单内关闭服务",
+                    title = stringResource(R.string.service_partial_disable),
+                    subtitle = stringResource(R.string.service_partial_disable_description),
                     checked = store.enableBlockA11yAppList && privilegeOk,
                     onCheckedChange = vm.scope.launchUiAction<Boolean> { enabled ->
                         if (enabled) {
@@ -618,18 +640,19 @@ fun useSettingsPage(): ScaffoldExt {
                     },
                 )
                 AnimatedVisibility(visible = lazyOn) {
-                    SettingItem(title = "白名单", onClickLabel = "进入无障碍白名单页面", onClick = {
+                    SettingItem(title = stringResource(R.string.whitelist_title), onClickLabel = stringResource(R.string.a11y_whitelist_open), onClick = {
                         mainVm.navigatePage(BlockA11yAppListRoute)
                     })
                 }
             }
 
             val shaderOk = isRuntimeShaderSupported()
-            val appearance = homeAppearance(store.useFloatingNavBar, store.enableMiuixBlur,
+            val blurEnabled = rememberMiuixBlurEnabled(true, store.miuixBlurPreference)
+            val appearance = homeAppearance(store.useFloatingNavBar, blurEnabled,
                 store.enableLiquidGlass, shaderOk)
-            PreferenceGroup(title = "外观") {
+            PreferenceGroup(title = stringResource(R.string.settings_appearance)) {
                 TextMenu(
-                    title = "深色模式",
+                    title = stringResource(R.string.settings_dark_mode),
                     option = DarkThemeOption.objects.findOption(store.enableDarkTheme),
                     onOptionChange = {
                         vm.setDarkTheme(it.value)
@@ -638,32 +661,29 @@ fun useSettingsPage(): ScaffoldExt {
 
                 if (AndroidTarget.S) {
                     TextSwitch(
-                        title = "动态配色",
+                        title = stringResource(R.string.dynamic_colors),
                         checked = store.enableDynamicColor,
                         onCheckedChange = { vm.setDynamicColor(it) }
                     )
                 }
 
-                TextSwitch(
-                    title = "模糊",
-                    subtitle = if (shaderOk) "启用顶栏和底栏的模糊效果"
-                    else "当前设备不支持 RuntimeShader，无法启用模糊",
-                    checked = appearance.blur,
-                    enabled = shaderOk,
-                    onCheckedChange = { vm.setMiuixBlur(it) },
+                TextMenu(
+                    title = stringResource(R.string.settings_blur),
+                    option = MiuixBlurModeOption.forPreference(store.miuixBlurPreference),
+                    onOptionChange = { vm.setMiuixBlurPreference(it.value) },
                 )
                 TextSwitch(
-                    title = "悬浮底栏",
-                    subtitle = "在 Miuix 停靠底栏与悬浮底栏之间切换",
+                    title = stringResource(R.string.settings_floating_nav_bar),
+                    subtitle = stringResource(R.string.settings_floating_nav_bar_hint),
                     checked = appearance.floating,
                     onCheckedChange = { vm.setFloatingNavBar(it) },
                 )
                 TextSwitch(
-                    title = "液态玻璃",
+                    title = stringResource(R.string.settings_liquid_glass),
                     subtitle = when {
-                        !shaderOk -> "当前设备不支持液态玻璃"
-                        !appearance.glassAvailable -> "需同时开启模糊和悬浮底栏"
-                        else -> "为悬浮底栏和添加按钮启用液态玻璃效果"
+                        !shaderOk -> stringResource(R.string.settings_liquid_glass_unsupported)
+                        !appearance.glassAvailable -> stringResource(R.string.settings_liquid_glass_requires_blur)
+                        else -> stringResource(R.string.settings_liquid_glass_hint)
                     },
                     checked = appearance.glass,
                     enabled = appearance.glassAvailable,
@@ -671,8 +691,8 @@ fun useSettingsPage(): ScaffoldExt {
                 )
                 if (AndroidTarget.TIRAMISU) {
                     TextSwitch(
-                        title = "预测式返回",
-                        subtitle = "侧滑返回时预览上一页，切换后立即重建页面生效",
+                        title = stringResource(R.string.settings_predictive_back),
+                        subtitle = stringResource(R.string.settings_predictive_back_hint),
                         checked = store.enablePredictiveBack,
                         onCheckedChange = { enabled ->
                             vm.setPredictiveBack(enabled)
@@ -682,15 +702,15 @@ fun useSettingsPage(): ScaffoldExt {
                 }
             }
 
-            PreferenceGroup(title = "其他") {
-                SettingItem(title = "高级设置", onClick = {
+            PreferenceGroup(title = stringResource(R.string.settings_other)) {
+                SettingItem(title = stringResource(R.string.advanced_settings), onClick = {
                     mainVm.navigatePage(AdvancedPageRoute)
                 })
-                SettingItem(title = "备份恢复", onClick = {
+                SettingItem(title = stringResource(R.string.backup_restore), onClick = {
                     showBackupDlg = true
                 })
 
-                SettingItem(title = "关于", onClick = {
+                SettingItem(title = stringResource(R.string.about_title), onClick = {
                     mainVm.navigatePage(AboutRoute)
                 })
             }
@@ -729,11 +749,11 @@ private fun BlockA11yDialog(onDismissRequest: () -> Unit) = GkFullscreenDialog(o
         containerColor = MiuixTheme.colorScheme.surface,
         topBar = {
             PerfTopAppBar(
-                titleText = "局部关闭",
+                titleText = stringResource(R.string.service_partial_disable),
                 navigationIcon = {
                     PerfIconButton(
                         imageVector = PerfIcon.Close,
-                        onClickLabel = "关闭弹窗",
+                        onClickLabel = stringResource(R.string.dialog_close),
                         onClick = onDismissRequest,
                     )
                 },
@@ -743,7 +763,7 @@ private fun BlockA11yDialog(onDismissRequest: () -> Unit) = GkFullscreenDialog(o
             GkBottomActionBar {
                 Spacer(modifier = Modifier.weight(1f))
                 TextButton(
-                    text = "继续",
+                    text = stringResource(R.string.action_continue),
                     enabled = privilegeContext != null && statusRunning && ignoreBatteryOptimizations,
                     onClick = {
                         onDismissRequest()
@@ -766,23 +786,23 @@ private fun BlockA11yDialog(onDismissRequest: () -> Unit) = GkFullscreenDialog(o
                 .padding(horizontal = itemHorizontalPadding)
         ) {
             GkProvideTextStyle(MiuixTheme.textStyles.body2) {
-                Text(text = "「局部关闭」可在白名单应用内关闭服务，来解决界面异常，游戏掉帧或无障碍检测的问题")
+                Text(text = stringResource(R.string.a11y_partial_disable_help))
                 Spacer(modifier = Modifier.height(16.dp))
-                Text(text = "使用须知", style = MiuixTheme.textStyles.title3)
+                Text(text = stringResource(R.string.usage_notice), style = MiuixTheme.textStyles.title3)
                 Column(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    RequiredTextItem(text = "切换服务会造成短暂触摸卡顿，请自行测试后再编辑白名单")
-                    RequiredTextItem(text = "使用其它无障碍应用可能导致优化无效，可在服务关闭后自行确认")
-                    RequiredTextItem(text = "必须确保服务关闭后的持续后台运行，否则会被系统暂停或结束运行导致重启失败")
+                    RequiredTextItem(text = stringResource(R.string.a11y_partial_disable_touch_warning))
+                    RequiredTextItem(text = stringResource(R.string.a11y_other_services_warning))
+                    RequiredTextItem(text = stringResource(R.string.a11y_background_running_warning))
                 }
                 Spacer(modifier = Modifier.height(16.dp))
-                Text(text = "使用条件", style = MiuixTheme.textStyles.title3)
+                Text(text = stringResource(R.string.usage_requirements), style = MiuixTheme.textStyles.title3)
                 Column(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     RequiredTextItem(
-                        text = "Shizuku 授权",
+                        text = stringResource(R.string.a11y_shizuku_authorization),
                         enabled = privilegeContext == null,
                         imageVector = if (privilegeContext != null) PerfIcon.Check else PerfIcon.ArrowForward,
                         onClick = {
@@ -791,7 +811,7 @@ private fun BlockA11yDialog(onDismissRequest: () -> Unit) = GkFullscreenDialog(o
                         },
                     )
                     RequiredTextItem(
-                        text = "开启「常驻通知」",
+                        text = stringResource(R.string.persistent_notification_enable),
                         enabled = !statusRunning,
                         imageVector = if (statusRunning) PerfIcon.Check else PerfIcon.ArrowForward,
                         onClick = {
@@ -801,10 +821,10 @@ private fun BlockA11yDialog(onDismissRequest: () -> Unit) = GkFullscreenDialog(o
                         },
                     )
                     RequiredTextItem(
-                        text = "省电策略设置为无限制",
+                        text = stringResource(R.string.a11y_battery_unrestricted_requirement),
                         enabled = !ignoreBatteryOptimizations,
                         imageVector = if (ignoreBatteryOptimizations) PerfIcon.Check else PerfIcon.ArrowForward,
-                        onClickLabel = "打开忽略电池优化设置页面",
+                        onClickLabel = stringResource(R.string.battery_optimization_settings_open),
                         onClick = {
                             mainVm.scope.launchUi {
                                 mainVm.permissionRequests.ensurePermissions(
@@ -814,31 +834,31 @@ private fun BlockA11yDialog(onDismissRequest: () -> Unit) = GkFullscreenDialog(o
                         },
                     )
                     RequiredTextItem(
-                        text = "（可选）允许自启动",
+                        text = stringResource(R.string.optional_action_label, stringResource(R.string.autostart_allow)),
                         enabled = true,
                         imageVector = PerfIcon.OpenInNew,
-                        onClickLabel = "打开应用详情页面",
+                        onClickLabel = stringResource(R.string.app_details_open),
                         onClick = {
                             openAppDetailsSettings()
                         },
                     )
                     RequiredTextItem(
-                        text = "（可选）在「最近任务」锁定",
+                        text = stringResource(R.string.optional_action_label, stringResource(R.string.recents_lock)),
                         enabled = true,
                         imageVector = PerfIcon.OpenInNew,
-                        onClickLabel = "打开应用详情页面",
+                        onClickLabel = stringResource(R.string.app_details_open),
                         onClick = {
                             val pc = privilegeContextFlow.value
                             if (pc != null) {
                                 pc.keyevent(KeyEvent.KEYCODE_APP_SWITCH)
                             } else {
-                                toast("请先授权 Shizuku")
+                                toast(UiStrings.a11y_shizuku_required)
                             }
                         },
                     )
                 }
                 Spacer(modifier = Modifier.height(16.dp))
-                Text(text = "某些场景下服务刚启动时概率不工作，如多次遇到此情况则不建议使用此功能")
+                Text(text = stringResource(R.string.a11y_start_unreliable_warning))
             }
             Spacer(modifier = Modifier.height(EmptyHeight))
         }

@@ -40,6 +40,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import li.gkd.app.text.UiStrings
+import li.gkd.app.ui.share.logUiError
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.a11y.A11yRuntime
 import li.gkd.app.appScope
 import li.gkd.app.data.AppInfo
@@ -144,9 +146,11 @@ class HttpService : LifecycleHookService() {
                     )
                     val server = try {
                         createServer(port, if (lan) "0.0.0.0" else "127.0.0.1", session).apply { start() }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
-                        toast(UiStrings.http_service_start_failed(e.stackTraceToString()))
-                        LogUtils.d("HTTP服务启动失败", e)
+                        logUiError("start HTTP service", e)
+                        toast(UiStrings.http_service_start_failed(safeUiErrorMessage(e)))
                         stopSelf()
                         return@collectLatest
                     }

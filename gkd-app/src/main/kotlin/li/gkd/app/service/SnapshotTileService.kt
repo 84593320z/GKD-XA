@@ -36,7 +36,7 @@ private fun execSnapshot() {
             readActivePackage = { A11yRuntime.getRoot(service)?.packageName?.toString() },
             readDismissActionAvailability = { AndroidGlobalActions.queryNotificationShadeDismissAvailability(service) },
             dismissShade = { AndroidGlobalActions.dismissNotificationShade(service) },
-            showManualDismissHint = { toast("请手动收起通知栏以继续捕获快照", forced = true) },
+            showManualDismissHint = { toast(UiStrings.snapshot_dismiss_shade, forced = true) },
         )
         val error = when (target) {
             SnapshotTileTarget.APP -> null

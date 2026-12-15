@@ -1,23 +1,51 @@
 package li.gkd.app.store
 
+import android.system.Os
+import android.system.OsConstants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import li.gkd.app.text.UiStrings
+import li.gkd.app.app
 import li.gkd.app.appScope
 import li.gkd.app.data.settings.SettingsRepository
+import li.gkd.app.data.settings.SettingsRestoreJournal
 import li.gkd.app.data.settings.SettingsStore
+import li.gkd.app.ui.component.effect.shouldEnableMiuixBlurByDefault
 import li.gkd.app.priv.PrivilegeOwnerLifecycle
 import li.gkd.app.util.AppListString
 import li.gkd.app.util.FolderUtils
 import li.gkd.app.util.ToastUtils.toast
 import li.gkd.app.util.launchLogged
+import li.gkd.db.Db
+import java.io.File
 
 object AppStore {
+    private val recoveryMutex = Mutex()
+    @Volatile private var recovered = false
+
+    private fun syncDirectory(directory: File) {
+        val fd = Os.open(directory.absolutePath, OsConstants.O_RDONLY, 0)
+        try { Os.fsync(fd) } finally { Os.close(fd) }
+    }
+
+    /** Startup only. A failed replay keeps lazy access disabled and can be retried in-process. */
+    internal suspend fun recoverInterruptedRestore() = recoveryMutex.withLock {
+        if (!recovered) {
+            SettingsRestoreJournal(FolderUtils.storeFolder, Db.settingsRestoreDao, ::syncDirectory).recover()
+            recovered = true
+        }
+    }
+
     private val repository by lazy {
+        check(recovered) { "Settings recovery must finish before loading the store" }
         SettingsRepository(
             storeFolder = FolderUtils.storeFolder,
             scope = appScope,
-            defaultSettings = { SettingsStore() },
+            defaultSettings = {
+                SettingsStore(enableMiuixBlur = shouldEnableMiuixBlurByDefault(app))
+            },
             defaultBlockMatchAppList = AppListString::getDefaultBlockList,
         )
     }
@@ -77,6 +105,12 @@ object AppStore {
     fun updateSettings(transform: (SettingsStore) -> SettingsStore) =
         repository.updateSettings(transform)
 
+    fun updateSettingsAndGet(transform: (SettingsStore) -> SettingsStore) =
+        repository.updateSettingsAndGet(transform)
+
+    internal fun tryUpdateAiProviders(transform: (SettingsStore) -> SettingsStore) =
+        repository.tryUpdateAiProviders(transform)
+
     fun incrementActionCount() = repository.incrementActionCount()
 
     fun updateBlockMatchAppList(transform: (Set<String>) -> Set<String>) =
@@ -99,10 +133,10 @@ object AppStore {
 
     fun exportBackupEntries(): Map<String, String> = repository.exportBackupEntries()
 
-    suspend fun <T> withBackupRestore(
-        entries: Map<String, String>,
-        block: suspend () -> T,
-    ): T = repository.withBackupRestore(entries, block)
+    internal suspend fun <T> withBackupRestore(
+        entries: () -> Map<String, String>,
+        block: suspend (record: suspend () -> Unit) -> T,
+    ): T = repository.withBackupRestore(Db.settingsRestoreDao, ::syncDirectory, entries, block)
 
     fun toggleEnableMatch() {
         if (storeFlow.value.enableMatch) {

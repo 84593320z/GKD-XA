@@ -1,0 +1,87 @@
+name: Device-Test
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+concurrency:
+  group: device-${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  android-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [api26, latest]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: zulu
+          java-version: '21'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+          packages: 'platform-tools platforms;android-37.0 platforms;android-37.2 build-tools;37.0.0 emulator'
+      - uses: gradle/actions/setup-gradle@4c125117fe7c5aed11272ec4213f602f012f89f2 # v5
+      - name: Select and install emulator image
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          sdkmanager --list --channel=0 > "$RUNNER_TEMP/sdk-catalog"
+          if [[ "$TARGET" == api26 ]]; then
+            image='system-images;android-26;google_apis;x86_64'
+          else
+            # SDK tools print either semicolon package IDs or slash-separated paths.
+            image=$(awk '{gsub("/", ";", $1); print $1}' "$RUNNER_TEMP/sdk-catalog" |
+              grep -E '^system-images;android-[0-9]+(\.[0-9]+)?;google_apis(_ps16k)?;x86_64$' |
+              sort -t ';' -k2,2V -k3,3r | tail -1)
+          fi
+          platform=$(cut -d ';' -f2 <<< "$image")
+          api=$(cut -d '-' -f2 <<< "$platform" | cut -d . -f1)
+          [[ "$TARGET" == api26 || "$api" -gt 26 ]]
+          echo "Image: $image" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "EXPECTED_API=$api" >> "$GITHUB_ENV"
+          sdkmanager "$image"
+      - name: Create and boot emulator
+        run: |
+          echo no | avdmanager create avd --force --name device-test --package "$IMAGE" --device pixel_2
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -avd device-test -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect > emulator.log 2>&1 &
+          timeout 180 adb wait-for-device
+          timeout 360 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
+          actual_api=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
+          serial=$(adb get-serialno)
+          [[ "$serial" =~ ^emulator-[0-9]+$ ]]
+          echo "ANDROID_SERIAL=$serial" >> "$GITHUB_ENV"
+          echo "Booted $serial at API $actual_api from $IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$actual_api" = "$EXPECTED_API"
+      - name: Run device regressions
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :gkd-app:connectedGkdDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true --stacktrace
+          python3 scripts/verify_device_tests.py gkd-app/build/outputs/androidTest-results/connected
+          if [[ "$EXPECTED_API" =~ ^2[678]$ ]]; then
+            bash scripts/check_legacy_downloads.sh
+          fi
+          bash scripts/check_cold_start.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: device-test-results-${{ matrix.target }}
+          path: |
+            **/build/outputs/androidTest-results/**
+            **/build/reports/androidTests/**
+            emulator.log
+          if-no-files-found: warn

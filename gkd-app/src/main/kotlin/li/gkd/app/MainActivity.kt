@@ -2,6 +2,7 @@ package li.gkd.app
 
 import android.content.Intent
 import android.graphics.Color
+import android.content.Context
 import android.os.Bundle
 import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
@@ -18,12 +19,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import li.gkd.app.text.UiStrings
+import li.gkd.app.platform.lifecycle.ResumedActivityRef
 import li.gkd.app.platform.lifecycle.useMainActivityLifecycle
 import li.gkd.app.platform.lifecycle.useLogLifecycle
 import li.gkd.app.permission.PermissionRequests
@@ -34,8 +37,11 @@ import li.gkd.app.store.AppStore.storeFlow
 import li.gkd.app.ui.component.GkActionButton
 import li.gkd.app.ui.share.ActivityImeController
 import li.gkd.app.ui.share.ActivityResultRequests
+import li.gkd.app.ui.share.isUiPermissionFailure
+import li.gkd.app.ui.share.safeUiErrorLogSummary
 import li.gkd.app.ui.app.AppRoot
 import li.gkd.app.util.AndroidTarget
+import li.gkd.app.util.LogUtils
 import li.gkd.app.util.SystemDownloads
 import li.gkd.app.util.applyPredictiveBackEnabled
 import li.gkd.app.util.mapState
@@ -48,13 +54,32 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
 
+
+private const val INTERRUPTED_LAUNCH_INTENT_STATE = "li.gkd.app.MainActivity.interruptedLaunchIntent"
+
+internal fun launchIntentFailureMessage(error: Throwable): String =
+    if (isUiPermissionFailure(error)) UiStrings.launch_intent_permission_denied else UiStrings.launch_intent_failed
+
 class MainActivity : ComponentActivity() {
+    companion object {
+        private val resumedActivity = ResumedActivityRef<MainActivity> {
+            !it.isFinishing && !it.isDestroyed
+        }
+
+        fun currentResumedOrNull(): MainActivity? = resumedActivity.currentOrNull()
+
+        suspend fun awaitCurrentResumed(): MainActivity = resumedActivity.await()
+    }
+
     val mainVm by viewModels<MainViewModel>()
     val imeController = ActivityImeController(this)
     private val activityResultHost = ActivityResultRequests.Host(this)
     private val permissionRequestHost = PermissionRequests.Host(this)
 
     private var runtimeInitialized = false
+    private var predictiveBackEnabledAtAttach = false
+    private var interruptedLaunchIntent = false
+    private val launchIntentDispatchViewModel by viewModels<LaunchIntentDispatchViewModel>()
 
     private fun initializeRuntime() {
         // Register only after storage and application runtime are ready. LifecycleRegistry
@@ -68,7 +93,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        applyPredictiveBackEnabled(storeFlow.value.enablePredictiveBack)
+
         activityResultHost.bind(mainVm.activityResults)
         permissionRequestHost.bind(mainVm.permissionRequests)
         mainVm.registerCurrent()
@@ -77,13 +102,14 @@ class MainActivity : ComponentActivity() {
         if (storeFlow.value.enableBlockA11yAppList) {
             updateTopTaskAppId(META.appId)
         }
+        if (interruptedLaunchIntent) {
+            toast(UiStrings.launch_intent_interrupted, forced = true)
+            interruptedLaunchIntent = false
+        }
         setContent {
             AppRoot()
             LaunchedEffect(Unit) {
-                intent?.let {
-                    mainVm.handleIntent(it)
-                    intent = null
-                }
+                dispatchPendingLaunchIntent()
             }
         }
     }
@@ -103,12 +129,22 @@ class MainActivity : ComponentActivity() {
         tryStartActivity(Intent.createChooser(intent, title))
     }
 
-    suspend fun saveFileToDownloads(file: File) {
+    suspend fun saveFileToDownloads(file: File): Boolean {
         if (!mainVm.permissionRequests.ensurePermissions(PermissionStates.writeExternalStorage)) {
-            return
+            return false
         }
-        val savedName = SystemDownloads.save(file) ?: return
+        val savedName = SystemDownloads.save(file) ?: return false
         toast(UiStrings.file_saved_to_downloads(savedName))
+        return true
+    }
+
+    override fun attachBaseContext(newBase: Context) {
+        if (AndroidTarget.TIRAMISU) {
+            // Storage migration may still be running. Start with predictive back disabled.
+            predictiveBackEnabledAtAttach = appRuntimeReady.isCompleted && storeFlow.value.enablePredictiveBack
+            newBase.applyPredictiveBackEnabled(predictiveBackEnabledAtAttach)
+        }
+        super.attachBaseContext(newBase)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -116,11 +152,19 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         fixTransparentNavigationBar()
         super.onCreate(savedInstanceState)
+        val restoredState = LaunchIntentDispatchState.restore(
+            isRestored = savedInstanceState != null,
+            originalLaunchIntent = intent,
+        )
+        restoredState.pendingIntents().forEach(::enqueueLaunchIntent)
+        interruptedLaunchIntent = savedInstanceState?.getBoolean(INTERRUPTED_LAUNCH_INTENT_STATE) == true &&
+            !launchIntentDispatchViewModel.hasOutstandingRequests()
+        setIntent(Intent())
         addOnNewIntentListener { nextIntent ->
-            intent = nextIntent
+            enqueueLaunchIntent(nextIntent)
+            setIntent(Intent())
             if (runtimeInitialized) {
-                mainVm.handleIntent(nextIntent)
-                intent = null
+                dispatchPendingLaunchIntent()
             }
         }
         setContent {
@@ -136,12 +180,16 @@ class MainActivity : ComponentActivity() {
                     ) {
                         if (failure == null) {
                             CircularProgressIndicator()
-                            Text("正在准备应用数据，请稍候…")
+                            Text(stringResource(R.string.startup_preparing))
                         } else {
-                            Text("应用数据准备失败")
-                            Text(failure?.message ?: "请稍后重试")
-                            Text("原有数据已保留。请检查存储空间后重试。")
-                            GkActionButton(emphasized = true, onClick = ::retryAppStartup) { Text("重试") }
+                            Text(stringResource(R.string.startup_prepare_failed))
+                            Text(stringResource(
+                                if (failure?.let(::isUiPermissionFailure) == true) R.string.startup_access_denied
+                                else R.string.startup_retry_hint,
+                            ))
+                            GkActionButton(emphasized = true, onClick = ::retryAppStartup) {
+                                Text(stringResource(R.string.action_retry))
+                            }
                         }
                     }
                 }
@@ -149,8 +197,53 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             appRuntimeReady.await()
-            initializeRuntime()
+            if (AndroidTarget.TIRAMISU && predictiveBackEnabledAtAttach != storeFlow.value.enablePredictiveBack) {
+                // The next instance attaches with the saved preference and retains pending Intents in its ViewModel.
+                recreate()
+            } else {
+                initializeRuntime()
+            }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumedActivity.onResume(this)
+    }
+
+    override fun onPause() {
+        resumedActivity.onPause(this)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        resumedActivity.onPause(this)
+        super.onDestroy()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // Save only a recovery hint; never serialize URI payloads or one-shot provenance tokens.
+        outState.putBoolean(
+            INTERRUPTED_LAUNCH_INTENT_STATE,
+            interruptedLaunchIntent || launchIntentDispatchViewModel.hasOutstandingRequests(),
+        )
+    }
+
+    private fun enqueueLaunchIntent(nextIntent: Intent) {
+        if (!launchIntentDispatchViewModel.enqueue(nextIntent)) {
+            toast(UiStrings.launch_intent_queue_full, forced = true)
+        }
+    }
+
+    private fun dispatchPendingLaunchIntent() {
+        launchIntentDispatchViewModel.dispatchPending(
+            dispatch = mainVm::handleIntent,
+            onFailure = { error ->
+                LogUtils.d(safeUiErrorLogSummary(error))
+                toast(launchIntentFailureMessage(error), forced = true)
+            },
+        )
     }
 
     private fun fixTransparentNavigationBar() {

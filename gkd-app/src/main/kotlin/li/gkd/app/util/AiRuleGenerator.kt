@@ -2,18 +2,20 @@ package li.gkd.app.util
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import li.gkd.app.app
@@ -24,8 +26,15 @@ import li.gkd.app.data.settings.AiEndpointMode
 import li.gkd.app.data.settings.AiModel
 import li.gkd.app.data.snapshot.SnapshotRepository
 import li.gkd.app.data.subscription.SubscriptionRepository
+import li.gkd.app.notif.NotificationCatalog
+import li.gkd.app.notif.NotificationDispatcher
+import li.gkd.app.notif.NotificationPostResult
+import li.gkd.app.notif.PostedNotification
 import li.gkd.app.store.AppStore.storeFlow
+import li.gkd.app.text.UiStrings
+import li.gkd.db.Db
 import li.gkd.db.LOCAL_SUBS_ID
+import java.net.SocketTimeoutException
 
 @Serializable
 data class ChatMessage(
@@ -85,7 +94,7 @@ object AiRuleGenerator {
     private val scheduler = AiTaskScheduler<AiGenerateTask>(
         appScope,
         onFailure = { e ->
-            ToastUtils.toast("AI 任务失败：" + analyzeConnectionError(e))
+            ToastUtils.toast(UiStrings.ai_more_task_failed(analyzeConnectionError(e)))
             LogUtils.d("AI task failed (" + e.javaClass.simpleName + ")")
         },
     ) { task ->
@@ -115,7 +124,7 @@ object AiRuleGenerator {
 
     private fun buildApiEndpoint(config: AiConfig): String = AiApiUrls.buildApiEndpoint(config)
 
-    const val PUBLIC_HTTP_HINT = AiApiUrls.PUBLIC_HTTP_HINT
+    val PUBLIC_HTTP_HINT: String get() = AiApiUrls.PUBLIC_HTTP_HINT
 
     fun validateAiConfig(config: AiConfig, requireModel: Boolean = true): String? =
         AiApiUrls.validateAiConfig(config, requireModel)
@@ -179,46 +188,48 @@ object AiRuleGenerator {
         (params["thinking"] as? JsonObject)?.get("type")?.jsonPrimitive?.content == "enabled"
 
     fun analyzeConnectionError(e: Throwable): String {
+        if (e is AiHttpFailure) return e.localizedHint()
+        if (e is SocketTimeoutException || e is TimeoutCancellationException) return UiStrings.ai_more_timeout
         val msg = e.message.orEmpty()
         val lower = msg.lowercase()
         return when {
             lower.contains("model_not_found") || lower.contains("no available") ||
                 msg.contains("无可用") || msg.contains("模型不存在") ->
-                "模型不可用：当前 Key 没有这个模型的权限，或服务商还没上架它。"
+                UiStrings.ai_more_model_unavailable
 
             lower.contains("401") || lower.contains("403") ||
                 lower.contains("unauthorized") || lower.contains("invalid api key") ||
                 lower.contains("invalid_api_key") || lower.contains("authentication") ->
-                "鉴权失败：API Key 无效、已过期，或没有这个模型的权限。"
+                UiStrings.ai_more_auth_failed
 
             lower.contains("402") || lower.contains("insufficient") ||
                 msg.contains("余额不足") || msg.contains("欠费") ->
-                "余额不足：请到服务商控制台确认账户余额。"
+                UiStrings.ai_more_insufficient_balance
 
             lower.contains("429") || lower.contains("rate limit") || lower.contains("rate_limit") ||
                 msg.contains("限流") || msg.contains("请求过于频繁") ->
-                "请求太频繁被限流了，等一会儿再试。"
+                UiStrings.ai_more_rate_limit
 
             lower.contains("404") || lower.contains("not found") ->
-                "接口不存在：多半是 API 地址填错了，检查地址与路径是否完整。"
+                UiStrings.ai_more_endpoint_not_found
 
             lower.contains("max_tokens") || lower.contains("max tokens") ->
-                "输出上限被拒绝：请在服务商配置里调小 Max Tokens 再试。"
+                UiStrings.ai_more_token_limit
 
             lower.contains("timeout") || lower.contains("timed out") || msg.contains("超时") ->
-                "连接超时：网络太慢或服务商无响应，稍后再试。"
+                UiStrings.ai_more_timeout
 
             lower.contains("unable to resolve host") || lower.contains("no address associated") ||
                 lower.contains("unknownhost") ->
-                "域名解析失败：设备当前连不上这个地址，检查网络或地址拼写。"
+                UiStrings.ai_more_host_unresolved
 
             lower.contains("ssl") || lower.contains("certificate") || lower.contains("handshake") ->
-                "证书错误：多半是地址协议写错（http/https），或服务商证书有问题。"
+                UiStrings.ai_more_certificate_error
 
             lower.contains("http 5") ->
-                "服务方错误：接口在服务商那边出错了，稍后再试。"
+                UiStrings.ai_more_provider_error
 
-            else -> "连接失败：检查 API 地址、Key 和网络后再试。"
+            else -> UiStrings.ai_more_connection_failed
         }
     }
 
@@ -230,30 +241,34 @@ object AiRuleGenerator {
 
     suspend fun fetchModels(config: AiConfig): Result<List<AiModel>> = cancellableResult {
         val body = AiTransport.shared.models(config)
-            val data = json.parseToJsonElement(body).jsonObject["data"]
-                ?: throw Exception("接口未返回 data 字段")
-            data.jsonArray.mapNotNull { element ->
-                runCatching {
-                    val item = element.jsonObject
-                    val id = item["id"]?.jsonPrimitive?.content ?: return@runCatching null
-                    val label = (item["display_name"] ?: item["name"])?.jsonPrimitive?.content
-                    val capabilities = item["capabilities"].objectOrNull()
-                    val reasoning = item["supports_reasoning"].boolOrNullValue()
-                        ?: item["supported_parameters"].jsonArrayOrNull
-                            ?.any { it.jsonPrimitive.content == "reasoning_effort" }
-                        ?: capabilities?.get("supports_reasoning").boolOrNullValue()
-                    AiModel(
-                        modelId = id,
-                        displayName = label?.ifBlank { null } ?: id,
-                        contextWindow = item.intOf("context_length")
-                            ?: item["context_window"].intOrNullValue()
-                            ?: item["context_window"].objectOrNull()?.intOf("max_input_tokens")
-                            ?: capabilities?.intOf("max_input_tokens")
-                            ?: 0,
-                        reasoning = reasoning,
-                    )
-                }.getOrNull()
-            }
+        withContext(Dispatchers.Default) { parseModels(body) }
+    }
+
+    internal fun parseModels(body: String): List<AiModel> {
+        val root = json.parseToJsonElement(body) as? JsonObject ?: error(UiStrings.ai_more_missing_data)
+        check(root["error"] == null || root["error"] == JsonNull) { UiStrings.ai_more_missing_data }
+        val data = root["data"] as? JsonArray ?: error(UiStrings.ai_more_missing_data)
+        val models = data.mapNotNull { element ->
+            val item = element as? JsonObject ?: return@mapNotNull null
+            val id = item["id"].modelText() ?: return@mapNotNull null
+            val capabilities = item["capabilities"] as? JsonObject
+            val parameters = item["supported_parameters"] as? JsonArray
+            val reasoning = item["supports_reasoning"].boolOrNullValue()
+                ?: parameters?.mapNotNull { it.modelText() }?.takeIf { it.isNotEmpty() }?.contains("reasoning_effort")
+                ?: capabilities?.get("supports_reasoning").boolOrNullValue()
+            AiModel(
+                modelId = id,
+                displayName = item["display_name"].modelText() ?: item["name"].modelText() ?: id,
+                contextWindow = item["context_length"].positiveInt()
+                    ?: item["context_window"].positiveInt()
+                    ?: (item["context_window"] as? JsonObject)?.get("max_input_tokens").positiveInt()
+                    ?: capabilities?.get("max_input_tokens").positiveInt()
+                    ?: 0,
+                reasoning = reasoning,
+            )
+        }.distinctBy { it.modelId }
+        check(data.isEmpty() || models.isNotEmpty()) { UiStrings.ai_more_missing_data }
+        return models
     }
 
     private suspend fun <T> cancellableResult(block: suspend () -> T): Result<T> = try {
@@ -267,13 +282,13 @@ object AiRuleGenerator {
     private fun generationConfig(allowWhenAiDisabled: Boolean): AiConfig? {
         val settings = storeFlow.value
         if (!settings.aiEnable && !allowWhenAiDisabled) {
-            ToastUtils.toast("请先启用 AI 规则")
+            ToastUtils.toast(UiStrings.ai_more_enable_rules)
             return null
         }
         val config = settings.activeAiProvider()
         if (config == null || !config.usable || !config.enabled ||
             validateAiConfig(config) != null) {
-            ToastUtils.toast("请先在 AI 设置中选择并配置服务商")
+            ToastUtils.toast(UiStrings.ai_more_configure_provider)
             return null
         }
         // Freeze settings at admission: later edits/deletion cannot corrupt queued work.
@@ -291,7 +306,7 @@ object AiRuleGenerator {
         val selection = selectedNodeIds.toSet()
         val snapshot = admitAiInput(onFailure = { error ->
             LogUtils.d("AI input preparation failed (" + error.javaClass.simpleName + ")")
-            ToastUtils.toast("无法读取有效快照，请重新捕获后再试")
+            ToastUtils.toast(UiStrings.ai_more_snapshot_unreadable)
         }) {
             withContext(Dispatchers.IO) {
                 AiSnapshotInput.read(SnapshotRepository.snapshotFile(snapshotId), selection, includeAllNodes)
@@ -303,24 +318,23 @@ object AiRuleGenerator {
 
     private fun enqueue(task: AiGenerateTask): Boolean {
         val accepted = scheduler.enqueue(task)
-        ToastUtils.toast(if (accepted) "AI 任务已加入队列" else "AI 任务队列已满，请稍后再试")
+        ToastUtils.toast(if (accepted) UiStrings.ai_more_queued else UiStrings.ai_more_queue_full)
         return accepted
     }
 
     private suspend fun processRule(task: AiGenerateTask) {
         val snapshot = requireNotNull(task.snapshot)
         val content = loadPrompt() + "\n" + snapshot.content
-        ToastUtils.toast("AI 正在生成规则...", forced = true)
+        ToastUtils.toast(UiStrings.ai_more_generating, forced = true)
         val candidate = AiRuleCandidate(snapshot.appId)
         repeat(2) {
             val generated = candidate.accept(callAiApi(task.config, content))
             if (generated != null) {
-                val inserted = insertRuleToSubscription(generated)
-                ToastUtils.toast("AI 规则已添加到本地规则（" + inserted + " 组）")
+                ToastUtils.toast(saveAiRulesForReview(generated), forced = true)
                 return
             }
         }
-        ToastUtils.toast("AI 生成规则未通过应用范围或规则校验")
+        ToastUtils.toast(UiStrings.ai_more_validation_failed)
     }
 
     private suspend fun callAiApi(config: AiConfig, userContent: String): String = withTimeout(180_000) {
@@ -362,22 +376,40 @@ object AiRuleGenerator {
         error("AI request exceeded retry limit")
     }
 
-    private val JsonElement?.jsonArrayOrNull: JsonArray? get() = this as? JsonArray
-    private fun JsonElement?.objectOrNull(): JsonObject? = this as? JsonObject
-    private fun JsonElement?.intOrNullValue(): Int? = (this as? JsonPrimitive)?.intOrNull
+    private fun JsonElement?.modelText(): String? = (this as? JsonPrimitive)?.takeIf { it.isString }
+        ?.content?.trim()?.takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
+    private fun JsonElement?.positiveInt(): Int? = (this as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
     private fun JsonElement?.boolOrNullValue(): Boolean? = (this as? JsonPrimitive)?.booleanOrNull
-    private fun JsonObject.intOf(key: String): Int? = this[key].intOrNullValue()
 
-    private suspend fun insertRuleToSubscription(generated: RawSubscription): Int {
-        var inserted = 0
-        val updated = SubscriptionRepository.update(LOCAL_SUBS_ID) { current ->
-            val next = AiRuleImport.merge(current, generated)
-            val id = generated.apps.single().id
-            inserted = next.apps.single { it.id == id }.groups.size -
-                (current.apps.find { it.id == id }?.groups?.size ?: 0)
-            next
+}
+
+internal suspend fun saveAiRulesForReview(
+    generated: RawSubscription,
+    updateLocal: suspend ((RawSubscription, Set<Int>) -> RawSubscription) -> Boolean = { transform ->
+        SubscriptionRepository.update(LOCAL_SUBS_ID) { current ->
+            // Read under the same writer lock as config changes and backup restores. Even a
+            // deleted group's override can otherwise attach to a new group before review.
+            val reservedKeys = Db.subsAppGroupConfigDao.queryByAppId(LOCAL_SUBS_ID, generated.apps.single().id)
+                .first().mapTo(mutableSetOf()) { it.groupKey }
+            transform(current, reservedKeys)
         }
-        check(updated && inserted > 0) { "AI rules were not saved" }
-        return inserted
+    },
+    post: (PostedNotification) -> NotificationPostResult = NotificationDispatcher::postWithResult,
+): String {
+    val app = generated.apps.single()
+    var firstGroupKey: Int? = null
+    val saved = updateLocal { current, reservedKeys ->
+        val oldCount = current.apps.find { it.id == app.id }?.groups?.size ?: 0
+        val next = AiRuleImport.merge(current, generated, reservedKeys)
+        // The merge appends this batch and may remap a colliding generated key.
+        firstGroupKey = next.apps.single { it.id == app.id }.groups[oldCount].key
+        next
+    }
+    check(saved) { "AI rules were not saved" }
+    val notice = NotificationCatalog.aiRuleReview(app.id, checkNotNull(firstGroupKey), app.groups.size)
+    return if (post(notice) == NotificationPostResult.POSTED) {
+        UiStrings.ai_rule_review_saved(app.groups.size)
+    } else {
+        UiStrings.ai_rule_review_notification_unavailable(app.groups.size, app.id)
     }
 }

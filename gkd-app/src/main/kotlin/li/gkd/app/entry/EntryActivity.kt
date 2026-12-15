@@ -28,7 +28,9 @@ abstract class EntryActivity : Activity() {
             // 保留已有 MainActivity 及其 ViewModel，由 onNewIntent 处理入口参数。
             // 只转发 URI 授权，避免外部任务栈 flags 改变 MainActivity 的启动行为。
             navIntent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or sourceIntent.uriPermissionFlags()
-            navIntent.putExtra(activityNavSourceName, this::class.jvmName)
+            navIntent.removeExtra(activityNavSourceName)
+            navIntent.removeExtra(EntrySourceTokens.EXTRA_NONCE)
+            navIntent.putExtra(EntrySourceTokens.EXTRA_NONCE, EntrySourceTokens.issue(this::class.jvmName))
             startActivity(navIntent)
         }
         finish()

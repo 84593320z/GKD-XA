@@ -1,7 +1,13 @@
 package li.gkd.app.priv
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import li.gkd.aidl.IInstallResultListener
 import li.gkd.aidl.IUserService
@@ -23,6 +29,7 @@ import li.gkd.app.META
 import li.gkd.app.MainActivity
 import li.gkd.app.app
 import li.gkd.app.data.UserInfo
+import li.gkd.app.permission.AndroidPermissions
 import li.gkd.app.permission.PermissionStates
 import li.gkd.app.util.AndroidTarget
 import li.gkd.app.util.LogUtils
@@ -30,6 +37,61 @@ import priv.kit.core.Privilege
 import priv.kit.core.PrivilegeServerInfo
 import priv.kit.core.PrivilegeUserServiceConnection
 import priv.kit.core.command.PrivilegeCommand
+
+/** The backend may silently skip grants. Only a system permission check can clear this failure. */
+internal class PrivilegeSelfGrants(private val writeGranted: () -> Boolean) {
+    private enum class WriteFailure { Missing, Check, Root, Shell, ShellExit, Timeout }
+
+    private val writeMutex = Mutex()
+    private var attempted = false
+    private var writeFailure: WriteFailure? = null
+    private var otherFailures: List<String> = emptyList()
+
+    @Volatile
+    var failures: List<String> = emptyList()
+        private set
+
+    fun refresh(restricted: Boolean, grant: () -> List<String>): List<String> {
+        // Restricted servers intentionally skip app ops and optional permissions. WRITE_SECURE_SETTINGS
+        // remains required, including after the one fallback attempt has already been consumed.
+        otherFailures = if (restricted) emptyList() else grant()
+        verify(writeFailure ?: WriteFailure.Missing)
+        return failures
+    }
+
+    private fun verify(ifMissing: WriteFailure): Boolean {
+        writeFailure = try {
+            if (writeGranted()) null else ifMissing
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Throwable) {
+            WriteFailure.Check
+        }
+        failures = writeFailure?.let { otherFailures + "WRITE_SECURE_SETTINGS:${it.name}" } ?: otherFailures
+        return writeFailure == null
+    }
+
+    suspend fun ensureWrite(root: Boolean, timeoutMillis: Long = 5_000L, grant: suspend () -> Int) {
+        writeMutex.withLock {
+            if (verify(writeFailure ?: WriteFailure.Missing) || attempted) return
+            attempted = true
+            val failure = try {
+                when (withTimeout(timeoutMillis) { grant() }) {
+                    0 -> WriteFailure.Missing
+                    else -> WriteFailure.ShellExit
+                }
+            } catch (error: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                WriteFailure.Timeout
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Throwable) {
+                if (root) WriteFailure.Root else WriteFailure.Shell
+            }
+            verify(failure)
+        }
+    }
+}
 
 class PrivilegeContext private constructor(
     val serverInfo: PrivilegeServerInfo,
@@ -46,7 +108,7 @@ class PrivilegeContext private constructor(
     private val wmManager = CompatWindowManager()
     private val userService = IUserService.Stub.asInterface(userServiceConnection.binder)
     private var taskStackListenerRegistered = false
-    private var writeSecureSettingsAttempted = false
+    private val selfGrants = PrivilegeSelfGrants { app.checkGrantedPermission(Manifest.permission.WRITE_SECURE_SETTINGS) }
 
     /**
      * 为特权安装创建结果回调 sender（上游 8225f46a）：安装成功后由服务端进程里的
@@ -93,10 +155,48 @@ class PrivilegeContext private constructor(
         }
     }
 
-    fun grantSelf() {
-        if (Privilege.isPermissionRestricted()) return
-        allowAllSelfMode()
-        allowAllSelfPermission()
+    internal val grantFeedback = PrivilegeGrantFeedback()
+
+    val selfGrantFailures: List<String> get() = selfGrants.failures
+
+    fun grantSelf(): List<String> = selfGrants.refresh(Privilege.isPermissionRestricted()) {
+        val failures = mutableListOf<String>()
+        fun attempt(label: String, action: () -> Unit) {
+            try {
+                action()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Throwable) {
+                LogUtils.d("grantSelf failed: $label")
+                // The fallback and its verification own this permission's final outcome.
+                if (label != Manifest.permission.WRITE_SECURE_SETTINGS) failures += label
+            }
+        }
+        listOf(
+            "POST_NOTIFICATION" to AppOpsManagerHidden.OP_POST_NOTIFICATION,
+            "SYSTEM_ALERT_WINDOW" to AppOpsManagerHidden.OP_SYSTEM_ALERT_WINDOW,
+        ).forEach { (label, code) -> attempt(label) { setAllowSelfMode(code) } }
+        if (AndroidTarget.Q) attempt("ACCESS_ACCESSIBILITY") {
+            setAllowSelfMode(AppOpsManagerHidden.OP_ACCESS_ACCESSIBILITY)
+        }
+        if (AndroidTarget.TIRAMISU) attempt("ACCESS_RESTRICTED_SETTINGS") {
+            setAllowSelfMode(AppOpsManagerHidden.OP_ACCESS_RESTRICTED_SETTINGS)
+        }
+        if (AndroidTarget.UPSIDE_DOWN_CAKE) attempt("FOREGROUND_SERVICE_SPECIAL_USE") {
+            setAllowSelfMode(AppOpsManagerHidden.OP_FOREGROUND_SERVICE_SPECIAL_USE)
+        }
+        val permissions = buildList {
+            if (!PermissionStates.queryPackages.value) add(GetInstalledAppsPermission.PERMISSION_NAME)
+            add(PermissionStates.Manifest_permission_GET_APP_OPS_STATS)
+            add(Manifest.permission.WRITE_SECURE_SETTINGS)
+            if (!AndroidTarget.Q) addAll(AndroidPermissions.legacyStorage)
+            if (AndroidTarget.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+            if (AndroidTarget.CINNAMON_BUN) add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        }
+        permissions.forEach { permission ->
+            attempt(permission) { grantSelfPermission(permission) }
+        }
+        failures.toList()
     }
 
     /**
@@ -109,41 +209,24 @@ class PrivilegeContext private constructor(
      */
     suspend fun ensureWriteSecureSettings() {
         val permission = Manifest.permission.WRITE_SECURE_SETTINGS
-        if (app.checkGrantedPermission(permission)) return
-        // 每个特权连接只尝试一次：同步链会在开机/回前台反复触发，失败时不要每次都跑一条 shell
-        if (writeSecureSettingsAttempted) return
-        writeSecureSettingsAttempted = true
-
-        if (serverInfo.uid == 0) {
-            // root 分支正常会被 grantSelf() 覆盖，这里只做兜底重试。
-            try {
+        val root = serverInfo.uid == 0
+        selfGrants.ensureWrite(root) {
+            if (root) {
                 Privilege.grantRuntimePermission(
                     packageName = META.appId,
                     permissionName = permission,
                 )
-            } catch (e: Throwable) {
-                LogUtils.d(e, "ensureWriteSecureSettings root grant failed")
+                0
+            } else {
+                val process = Privilege.startCommand(
+                    PrivilegeCommand(listOf("pm", "grant", META.appId, permission))
+                )
+                try {
+                    process.awaitResult().exitCode
+                } finally {
+                    process.close()
+                }
             }
-            return
-        }
-
-        try {
-            val process = Privilege.startCommand(
-                PrivilegeCommand(listOf("pm", "grant", META.appId, permission))
-            )
-            try {
-                // 给 pm grant 设上限：这一步挂在同步链上，特权服务卡住不能把后续 arm 一起拖住
-                val result = withTimeout(5_000) { process.awaitResult() }
-                LogUtils.d("ensureWriteSecureSettings exitCode=${result.exitCode} stderr=${result.stderr.decodeToString().trim()}")
-            } finally {
-                process.close()
-            }
-        } catch (e: TimeoutCancellationException) {
-            LogUtils.d("ensureWriteSecureSettings timeout after 5s")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            LogUtils.d(e, "ensureWriteSecureSettings shell grant failed")
         }
     }
 
@@ -238,43 +321,12 @@ class PrivilegeContext private constructor(
         }
     }
 
-    private fun allowAllSelfMode() {
-        setAllowSelfMode(AppOpsManagerHidden.OP_POST_NOTIFICATION)
-        setAllowSelfMode(AppOpsManagerHidden.OP_SYSTEM_ALERT_WINDOW)
-        if (AndroidTarget.Q) {
-            setAllowSelfMode(AppOpsManagerHidden.OP_ACCESS_ACCESSIBILITY)
-        }
-        if (AndroidTarget.TIRAMISU) {
-            setAllowSelfMode(AppOpsManagerHidden.OP_ACCESS_RESTRICTED_SETTINGS)
-        }
-        if (AndroidTarget.UPSIDE_DOWN_CAKE) {
-            setAllowSelfMode(AppOpsManagerHidden.OP_FOREGROUND_SERVICE_SPECIAL_USE)
-        }
-    }
-
     private fun grantSelfPermission(name: String) {
         if (app.checkGrantedPermission(name)) return
         Privilege.grantRuntimePermission(
             packageName = META.appId,
             permissionName = name,
         )
-    }
-
-    private fun allowAllSelfPermission() {
-        if (!PermissionStates.queryPackages.value) {
-            grantSelfPermission(GetInstalledAppsPermission.PERMISSION_NAME)
-        }
-        grantSelfPermission(PermissionStates.Manifest_permission_GET_APP_OPS_STATS)
-        grantSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS)
-        if (!AndroidTarget.Q) {
-            grantSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        }
-        if (AndroidTarget.TIRAMISU) {
-            grantSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (AndroidTarget.CINNAMON_BUN) {
-            grantSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK)
-        }
     }
 
     companion object {
@@ -289,10 +341,12 @@ class PrivilegeContext private constructor(
                 return context
             } catch (e: Throwable) {
                 try {
-                    if (context == null) {
-                        userServiceConnection.unbind()
-                    } else {
-                        context.destroy()
+                    withContext(NonCancellable) {
+                        if (context == null) {
+                            userServiceConnection.unbind()
+                        } else {
+                            context.destroy()
+                        }
                     }
                 } catch (cleanupError: Throwable) {
                     e.addSuppressed(cleanupError)

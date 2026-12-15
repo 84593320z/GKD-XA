@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -38,6 +39,7 @@ import li.gkd.app.MainViewModel
 import li.gkd.app.R
 import li.gkd.app.store.AppStore
 import li.gkd.app.store.AppStore.storeFlow
+import li.gkd.app.text.UiStrings
 import li.gkd.app.ui.component.GkPageBottomSpace
 import li.gkd.app.ui.component.GkPageScaffold
 import li.gkd.app.ui.component.GkRotatingLoadingIcon
@@ -78,14 +80,14 @@ fun AboutPage() {
     )
 
     GkPageScaffold(
-        title = "关于",
+        title = UiStrings.about_title,
         navigationIcon = {
             PerfIconButton(imageVector = PerfIcon.ArrowBack, onClick = mainVm::popPage)
         },
         actions = {
             PerfIconButton(
                 imageVector = PerfIcon.Share,
-                contentDescription = "分享应用",
+                contentDescription = UiStrings.settings_more_share_app,
                 onClick = { showShareAppDlg = true },
             )
         },
@@ -103,7 +105,7 @@ fun AboutPage() {
                     ) {
                         Box(
                             modifier = Modifier.size(100.dp).clipToBounds()
-                                .clickable(onClickLabel = "版本信息", onClick = throttle { showInfoDlg = true }),
+                                .clickable(onClickLabel = UiStrings.version_info, onClick = throttle { showInfoDlg = true }),
                             contentAlignment = Alignment.Center,
                         ) {
                             Image(
@@ -115,7 +117,7 @@ fun AboutPage() {
                         }
                         Column(
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                .clickable(onClickLabel = "版本信息") { showInfoDlg = true }
+                                .clickable(onClickLabel = UiStrings.version_info) { showInfoDlg = true }
                                 .padding(vertical = 8.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -136,53 +138,57 @@ fun AboutPage() {
                 }
             }
             item(key = "project") {
-                PreferenceGroup(title = "项目") {
+                PreferenceGroup(title = UiStrings.settings_more_project) {
                     GkSettingItem(
-                        title = "开源代码",
+                        title = UiStrings.source_code,
                         onClick = { mainVm.openUrl(REPOSITORY_URL) },
+                    )
+                    GkSettingItem(
+                        title = stringResource(R.string.open_source_licenses),
+                        onClick = { mainVm.navigatePage(LicensesRoute) },
                     )
                     if (META.isGkdChannel) {
                         GkSettingItem(
-                            title = "捐赠支持",
+                            title = UiStrings.donate,
                             onClick = { mainVm.navigateWebPage(ShortUrlSet.URL10) },
                         )
                     }
                     GkSettingItem(
-                        title = "使用协议",
+                        title = UiStrings.terms_of_use,
                         onClick = { mainVm.navigateWebPage(ShortUrlSet.URL12) },
                     )
                     GkSettingItem(
-                        title = "隐私政策",
+                        title = UiStrings.privacy_policy,
                         onClick = { mainVm.navigateWebPage(ShortUrlSet.URL11) },
                     )
                 }
             }
             item(key = "feedback") {
-                PreferenceGroup(title = "反馈") {
+                PreferenceGroup(title = UiStrings.feedback_title) {
                     GkSettingItem(
-                        title = "问题反馈",
+                        title = UiStrings.feedback_report,
                         onClick = throttle {
                             mainVm.viewModelScope.launch {
                                 if (mainVm.dialogRequests.confirm(
-                                        title = "反馈须知",
+                                        title = UiStrings.feedback_notice,
                                         dismissOnRequest = true,
                                         text = buildAnnotatedString {
                                             val highlightStyle = SpanStyle(
                                                 fontWeight = FontWeight.Bold,
                                                 color = primaryColor,
                                             )
-                                            append("感谢您愿意花时间反馈，")
+                                            append(UiStrings.feedback_thanks_prefix)
                                             withStyle(style = highlightStyle) {
-                                                append("GKD 默认不携带任何规则，只接受应用本体功能相关的反馈")
+                                                append(UiStrings.feedback_scope)
                                             }
                                             append("\n\n")
-                                            append("请先判断是不是第三方规则订阅的问题，如果是，您应该向规则提供者反馈，而不是在此处反馈。")
+                                            append(UiStrings.feedback_subscription_notice)
                                             withStyle(style = highlightStyle) {
-                                                append("如果您已经确信是 GKD 应用本体的问题")
+                                                append(UiStrings.feedback_app_issue_prefix)
                                             }
-                                            append("，可点击下方继续反馈")
+                                            append(UiStrings.feedback_continue_suffix)
                                         },
-                                        confirmText = "继续",
+                                        confirmText = UiStrings.action_continue,
                                     )
                                 ) {
                                     mainVm.openUrl(ISSUES_URL)
@@ -191,7 +197,7 @@ fun AboutPage() {
                         },
                     )
                     GkSettingItem(
-                        title = "导出日志",
+                        title = UiStrings.logs_export,
                         imageVector = PerfIcon.Share,
                         onClick = {
                             mainVm.shareLog.show()
@@ -201,9 +207,9 @@ fun AboutPage() {
             }
             if (mainVm.updateStatus != null) {
                 item(key = "updates") {
-                    PreferenceGroup(title = "更新") {
+                    PreferenceGroup(title = UiStrings.action_update) {
                         TextMenu(
-                            title = "更新渠道",
+                            title = UiStrings.update_channel,
                             option = UpdateChannelOption.objects.findOption(store.updateChannel),
                         ) {
                             if (mainVm.updateStatus.checkUpdatingFlow.value) return@TextMenu
@@ -211,8 +217,8 @@ fun AboutPage() {
                             if (it.value == UpdateChannelOption.Beta.value) {
                                 mainVm.viewModelScope.launch {
                                     if (mainVm.dialogRequests.confirm(
-                                            title = "版本渠道",
-                                            text = "测试版本渠道更新快\n但不稳定可能存在较多BUG\n请谨慎使用",
+                                            title = UiStrings.version_channel,
+                                            text = UiStrings.beta_channel_warning,
                                         )
                                     ) {
                                         AppStore.updateSettings { s -> s.copy(updateChannel = selected.value) }
@@ -223,7 +229,7 @@ fun AboutPage() {
                             }
                         }
                         BasicComponent(
-                            title = "检查更新",
+                            title = UiStrings.update_check,
                             onClick = throttle {
                                 mainVm.updateStatus.checkUpdate(true)
                             },

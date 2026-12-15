@@ -1,6 +1,6 @@
 package li.gkd.app.feature.snapshot
 
-import androidx.activity.compose.LocalActivity
+
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
@@ -26,7 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.serialization.Serializable
-import li.gkd.app.MainActivity
+
 import li.gkd.app.MainViewModel
 import li.gkd.app.core.state.Loadable
 import li.gkd.app.data.screenshotFile
@@ -40,6 +40,7 @@ import li.gkd.app.ui.component.GkIconButtonDefaults
 import li.gkd.app.ui.component.GkIcons
 import li.gkd.app.ui.component.GkRetainedSheet
 import li.gkd.app.ui.component.SheetRequest
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.util.getShowActivityId
 import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
 import top.yukonga.miuix.kmp.basic.Text
@@ -55,7 +56,6 @@ data class SnapshotPreviewRoute(
 @Composable
 fun SnapshotPreviewPage(route: SnapshotPreviewRoute) {
     val mainVm = MainViewModel.requireCurrent()
-    val activity = LocalActivity.current as MainActivity
     val vm = viewModel<SnapshotVm>()
     val loadableState by vm.uiState.collectAsStateWithLifecycle()
     val state = loadableState.value
@@ -147,7 +147,6 @@ fun SnapshotPreviewPage(route: SnapshotPreviewRoute) {
                 val actions = SnapshotActionHandler(
                     mainVm = mainVm,
                     vm = vm,
-                    activity = activity,
                     onReplaced = { imageVersion++ },
                     onBeforeDelete = {
                         if (routeAfterDelete == null) {
@@ -173,6 +172,7 @@ fun SnapshotPreviewPage(route: SnapshotPreviewRoute) {
                     onShare = { actions.share(snapshot) },
                     onSaveToDownloads = { actions.saveToDownloads(snapshot) },
                     onUpload = { actions.upload(snapshot) },
+                    onReupload = { actions.upload(snapshot, replaceExisting = true) },
                     onSaveToAlbum = { actions.saveToAlbum(snapshot) },
                     onReplace = { actions.replace(snapshot) },
                     onDelete = { actions.delete(snapshot) },
@@ -201,7 +201,8 @@ fun SnapshotPreviewPage(route: SnapshotPreviewRoute) {
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = (loadableState as? Loadable.Failure)?.cause?.message
+                            text = (loadableState as? Loadable.Failure)?.cause
+                                ?.let { safeUiErrorMessage(it, UiStrings.data_load_failed) }
                                 ?: UiStrings.snapshot_missing_or_deleted,
                             style = MiuixTheme.textStyles.body2,
                             textAlign = TextAlign.Center,

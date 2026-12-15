@@ -100,6 +100,79 @@ class RegexOptimizationTest {
     }
 
     @Test
+    fun unsafeRegexComplexityAndOversizedInputsAreRejected() {
+        listOf("(a+)+$", "(a|aa)+$", "(a)\\1", "a*a*a*a*a*a*a*b").forEach { pattern ->
+            assertIs<RegexCompileResult.Failure>(pattern.compileRegex(), pattern)
+        }
+        assertIs<RegexCompileResult.Failure>(("a".repeat(65_537)).compileRegex())
+
+        listOf("a+", "(ab)+", "[()]\\d{1,3}", "a\\.b").forEach { pattern ->
+            assertIs<RegexCompileResult.Success>(pattern.compileRegex(), pattern)
+        }
+
+        val nonSimple = assertIs<RegexCompileResult.Success>("a.*b".compileRegex())
+        assertEquals(true, nonSimple.matches("a" + "x".repeat(4_094) + "b"))
+        assertEquals(false, nonSimple.matches("a" + "x".repeat(4_095) + "b"))
+    }
+
+    @Test
+    fun commentsCannotHideUnsafeRepetitionsOrBackreferences() {
+        listOf(
+            "(?x)(a+#[\n)+$",
+            "(?ix-s:(a+#[\r\n)+$)",
+            "a(?sx)# [\n(b)\\1",
+            "(?x)(a+)  +$",
+            "(a+)(?#[)+$",
+            "\\Q[\\E(a+)+$",
+            "\\c[(a+)+$",
+        ).forEach { pattern ->
+            assertIs<RegexCompileResult.Failure>(pattern.compileRegex(), pattern)
+        }
+
+        // The selector scanner decodes the escaped newline before compiling the regex.
+        val source = "[text~='(?x)(a+#[\\n)+$']"
+        val failure = assertIs<SelectorCompileResult.Failure>(Selector.compile(source))
+        assertEquals("Regex comments mode is not supported", failure.error.detail)
+        assertIs<SelectorParseResult.Failure>(Selector.parse(source))
+    }
+
+    @Test
+    fun literalXAndOrdinaryFlagsKeepTheirMeaning() {
+        listOf(
+            "(?is)x#.*" to "X#suffix",
+            "[x#]+" to "#xx",
+            "[(?x)]" to "x",
+            "\\(\\?x\\)" to "(?x)",
+            "(?i:x)" to "X",
+        ).forEach { (pattern, input) ->
+            val regex = assertIs<RegexCompileResult.Success>(pattern.compileRegex(), pattern)
+            assertEquals(true, regex.matches(input), pattern)
+        }
+    }
+
+    @Test
+    fun inlineFlagsAndLongLinearLiteralPatternsRemainSupported() {
+        val inlineFlags = assertIs<RegexCompileResult.Success>("(?is).*abc.*".compileRegex())
+        assertEquals(true, inlineFlags.matches("ABC"))
+
+        // Long, overlapping prefixes exercise the literal matcher inside its input budget.
+        val pattern = "(?is).*" + "a".repeat(2_047) + "b.*"
+        val optimized = assertIs<RegexCompileResult.Success>(pattern.compileRegex())
+        val boundary = "a".repeat(4_095) + "B"
+        assertEquals(true, optimized.matches(boundary))
+        assertEquals(false, optimized.matches("a".repeat(4_096)))
+        assertEquals(false, optimized.matches(boundary + "!"))
+    }
+
+    @Test
+    fun longPatternsCanCompileEvenWhenNoAllowedInputCanContainTheLiteral() {
+        val literal = "a".repeat(60_000) + "b"
+        val longPattern = assertIs<RegexCompileResult.Success>(("(?is).*" + literal + ".*").compileRegex())
+        assertEquals(false, longPattern.matches("a".repeat(4_096)))
+        assertEquals(false, longPattern.matches(literal))
+    }
+
+    @Test
     fun regexMetacharactersKeepTheirRegexMeaning() {
         val node = TestNode(
             key = "node",

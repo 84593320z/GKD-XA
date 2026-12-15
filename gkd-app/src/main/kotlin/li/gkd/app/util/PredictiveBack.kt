@@ -2,6 +2,7 @@ package li.gkd.app.util
 
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.util.Log
 
 /**
  * 运行时开关预测式返回。依赖系统 [ApplicationInfo.setEnableOnBackInvokedCallback]（@hide），
@@ -16,6 +17,7 @@ fun Context.applyPredictiveBackEnabled(enabled: Boolean) {
         )
         method.invoke(applicationInfo, enabled)
     } catch (e: Throwable) {
-        LogUtils.d("applyPredictiveBackEnabled failed", e)
+        // Activity attachment can happen before the private log directory is ready.
+        Log.w("PredictiveBack", "Unable to configure predictive back", e)
     }
 }

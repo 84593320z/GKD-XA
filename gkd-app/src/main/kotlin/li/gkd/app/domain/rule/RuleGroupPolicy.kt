@@ -8,12 +8,14 @@ import li.gkd.db.SubsCategoryConfig
 import li.gkd.db.SubsGroupConfig
 import li.gkd.db.SubscriptionConfigSnapshot
 
-enum class RuleEnableSource(val label: String) {
-    Manual(UiStrings.rule_custom_setting),
-    Category(UiStrings.category_settings),
-    SubscriptionCategory(UiStrings.category_subscription_default),
-    GroupDefault(UiStrings.rule_group_default),
-    Invalid(UiStrings.rule_invalid),
+enum class RuleEnableSource(private val labelText: () -> String) {
+    Manual(UiStrings::rule_custom_setting),
+    Category(UiStrings::category_settings),
+    SubscriptionCategory(UiStrings::category_subscription_default),
+    GroupDefault(UiStrings::rule_group_default),
+    Invalid(UiStrings::rule_invalid);
+
+    val label: String get() = labelText()
 }
 
 data class RuleEnableDecision(val enabled: Boolean, val source: RuleEnableSource)
@@ -80,6 +82,7 @@ object RuleGroupPolicy {
             !group.valid -> RuleEnableSource.Invalid
             subsConfig?.enable != null -> RuleEnableSource.Manual
             group is RawSubscription.RawGlobalGroup -> RuleEnableSource.GroupDefault
+            group is RawSubscription.RawAppGroup && group.requiresManualEnable == true -> RuleEnableSource.GroupDefault
             categoryConfig?.enable != null -> RuleEnableSource.Category
             categoryConfig == null && category?.enable != null -> RuleEnableSource.SubscriptionCategory
             else -> RuleEnableSource.GroupDefault
@@ -103,9 +106,8 @@ object RuleGroupPolicy {
         categoryConfig: SubsCategoryConfig? = null,
     ): Boolean = group.valid && when (group) {
         is RawSubscription.RawAppGroup -> subsConfig?.enable
-            ?: getCategoryEnabled(category, categoryConfig)
-            ?: group.enable
-            ?: true
+            ?: if (group.requiresManualEnable == true) false
+            else getCategoryEnabled(category, categoryConfig) ?: group.enable ?: true
 
         is RawSubscription.RawGlobalGroup -> subsConfig?.enable ?: group.enable ?: true
     }

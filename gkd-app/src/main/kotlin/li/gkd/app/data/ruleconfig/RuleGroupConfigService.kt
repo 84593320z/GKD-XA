@@ -237,6 +237,6 @@ data class RuleSwitchResult(val changed: Int, val unchanged: Int, val invalid: I
     val failureMessage: String? get() = if (invalid > 0) UiStrings.rule_switch_skipped_count(invalid) else null
 
     val description: String get() = UiStrings.rule_switch_changed_counts(changed, unchanged) +
-        (failureMessage?.let { "，$it" } ?: "") +
+        (failureMessage?.let { UiStrings.rule_stats_separator + it } ?: "") +
         (if (restricted > 0) UiStrings.rule_switch_restricted_count_suffix(restricted) else "")
 }

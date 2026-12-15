@@ -14,7 +14,6 @@ import kotlinx.coroutines.withContext
 import li.gkd.app.text.UiStrings
 import li.gkd.app.core.state.Loadable
 import li.gkd.app.data.RawSubscription
-import li.gkd.app.data.SubscriptionInputParser
 import li.gkd.app.data.appinfo.AppInfoRepository
 import li.gkd.app.data.edit
 import li.gkd.app.data.prepareAppGroupsForCopy
@@ -26,6 +25,8 @@ import li.gkd.app.domain.rule.RuleSetting
 import li.gkd.app.domain.rule.toSwitchTarget
 import li.gkd.app.store.AppStore
 import li.gkd.app.ui.share.BaseViewModel
+import li.gkd.app.ui.share.logUiError
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.util.MutexState
 import li.gkd.app.util.RuleSortOption
 import li.gkd.app.util.ToastUtils.toast
@@ -125,6 +126,7 @@ class AppConfigVm(
         val action = if (backToClose) "back" else "click"
         val group = runCatching {
             val groupJson = buildJsonObject {
+                put("key", 0)
                 put("name", trimmedText.ifEmpty { trimmedId })
                 putJsonArray("rules") {
                     addJsonObject {
@@ -133,8 +135,14 @@ class AppConfigVm(
                     }
                 }
             }
-            SubscriptionInputParser.parse(groupJson.toString()).parseAppGroup(route.appId)
-        }.getOrElse { return it.message ?: UiStrings.simple_rule_input_required }
+            RawSubscription.parseAppGroup(groupJson).also { parsed ->
+                parsed.errorDesc?.let { return it }
+            }
+        }.getOrElse {
+            if (it is CancellationException || it !is Exception) throw it
+            logUiError("parse simple rule", it)
+            return safeUiErrorMessage(it, UiStrings.rule_format_error)
+        }
 
         return runCatching {
             SubscriptionRepository.update(LOCAL_SUBS_ID) { rawSubs ->
@@ -153,8 +161,9 @@ class AppConfigVm(
             toast(UiStrings.simple_rule_added)
             null
         }.getOrElse {
-            if (it is CancellationException) throw it
-            it.message ?: UiStrings.simple_rule_input_required
+            if (it is CancellationException || it !is Exception) throw it
+            logUiError("save simple rule", it)
+            safeUiErrorMessage(it, UiStrings.save_failed)
         }
     }
 

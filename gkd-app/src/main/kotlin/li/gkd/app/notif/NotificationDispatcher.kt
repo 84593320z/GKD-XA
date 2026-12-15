@@ -2,6 +2,7 @@ package li.gkd.app.notif
 
 import android.annotation.SuppressLint
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ComponentName
@@ -19,6 +20,35 @@ import li.gkd.app.permission.PermissionStates
 import li.gkd.app.util.AndroidTarget
 import li.gkd.app.util.LogUtils
 import li.gkd.app.util.componentName
+
+enum class NotificationPostResult {
+    POSTED,
+    PERMISSION_DENIED,
+    NOTIFICATIONS_DISABLED,
+    CHANNEL_MISSING,
+    CHANNEL_DISABLED,
+    FAILED,
+}
+
+internal fun notificationPostIfAvailable(
+    permissionGranted: Boolean,
+    notificationsEnabled: Boolean,
+    channelImportance: Int?,
+    dispatch: () -> Unit,
+): NotificationPostResult {
+    when {
+        !permissionGranted -> return NotificationPostResult.PERMISSION_DENIED
+        !notificationsEnabled -> return NotificationPostResult.NOTIFICATIONS_DISABLED
+        channelImportance == null -> return NotificationPostResult.CHANNEL_MISSING
+        channelImportance == NotificationManager.IMPORTANCE_NONE -> return NotificationPostResult.CHANNEL_DISABLED
+    }
+    return try {
+        dispatch()
+        NotificationPostResult.POSTED
+    } catch (_: Exception) {
+        NotificationPostResult.FAILED
+    }
+}
 
 object NotificationDispatcher {
     private val pendingIntentFlags get() = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -57,14 +87,41 @@ object NotificationDispatcher {
         return builder.build()
     }
 
+    @SuppressLint("MissingPermission")
+    fun postWithResult(notification: PostedNotification): NotificationPostResult {
+        return try {
+            val manager = NotificationManagerCompat.from(app)
+            notificationPostIfAvailable(
+                permissionGranted = PermissionStates.notification.updateAndGet(),
+                notificationsEnabled = manager.areNotificationsEnabled(),
+                channelImportance = manager.getNotificationChannel(notification.channel.id)?.importance,
+            ) {
+                manager.notify(notification.notificationTag, notification.id, build(notification))
+            }
+        } catch (_: Exception) {
+            NotificationPostResult.FAILED
+        }
+    }
+
     fun post(notification: PostedNotification) {
         if (!PermissionStates.notification.updateAndGet()) return
         @SuppressLint("MissingPermission")
         NotificationManagerCompat.from(app).notify(notification.id, build(notification))
     }
 
-    private fun Service.canStartForeground(): Boolean {
-        if (!AndroidTarget.UPSIDE_DOWN_CAKE) return true
+    /**
+     * 刷新已经 [startForeground] 过的前台通知：同 id 重发即可，系统仍把它当作该前台服务的通知
+     * （保留 FLAG_FOREGROUND_SERVICE；Android 12+ 延迟展示期间也会记下最新内容），
+     * 不必再调用 startForeground。
+     */
+    fun update(notification: ForegroundNotification) {
+        if (!PermissionStates.notification.updateAndGet()) return
+        @SuppressLint("MissingPermission")
+        NotificationManagerCompat.from(app).notify(notification.id, build(notification))
+    }
+
+    private fun Service.refreshForegroundServicePermissionState() {
+        if (!AndroidTarget.UPSIDE_DOWN_CAKE) return
         val serviceInfo = packageManager.getServiceInfo(
             ComponentName(this, javaClass),
             PackageManager.ComponentInfoFlags.of(0),
@@ -72,30 +129,54 @@ object NotificationDispatcher {
         val usesSpecialUse =
             serviceInfo.foregroundServiceType and
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE != 0
-        return !usesSpecialUse ||
-                PermissionStates.foregroundServiceSpecialUse.updateAndGet()
+        if (usesSpecialUse) PermissionStates.foregroundServiceSpecialUse.updateAndGet()
     }
 
-    fun startForeground(service: Service, notification: ForegroundNotification): Boolean {
-        if (!service.canStartForeground()) {
-            service.stopSelf()
-            return false
-        }
-        return try {
-            // 系统自动重启 startRequested 的 Service 时不会经过应用侧的启动检查，
-            // 且权限可能在检查后发生变化，因此这里仍需兜底 SecurityException。
+    fun startForeground(service: Service, notification: ForegroundNotification): Boolean =
+        startForeground(service, notification, notification.id)
+
+    internal fun startForeground(
+        service: Service,
+        notification: ForegroundNotification,
+        notificationId: Int,
+    ): Boolean = attemptForegroundStart(
+        start = {
+            runCatching {
+                NotificationChannels.ensureForForegroundService(service, notification.channel)
+            }.onFailure { channelError ->
+                runCatching { LogUtils.d("前台服务通知渠道准备失败", service.javaClass.name, channelError) }
+            }
             ServiceCompat.startForeground(
                 service,
-                notification.id,
+                notificationId,
                 build(notification),
                 if (AndroidTarget.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST else -1,
             )
-            true
-        } catch (e: SecurityException) {
-            service.canStartForeground()
+        },
+        onFailure = { e ->
+            if (e is SecurityException) {
+                runCatching { service.refreshForegroundServicePermissionState() }
+                    .onFailure { refreshError ->
+                        LogUtils.d("前台服务权限状态刷新失败", service.javaClass.name, refreshError)
+                    }
+            }
             LogUtils.d("前台服务启动失败", service.javaClass.name, e)
+            runCatching { ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+                .onFailure { cleanupError ->
+                    LogUtils.d("前台服务通知清理失败", service.javaClass.name, cleanupError)
+                }
             service.stopSelf()
-            false
-        }
+        },
+    )
+
+    internal fun attemptForegroundStart(
+        start: () -> Unit,
+        onFailure: (RuntimeException) -> Unit,
+    ): Boolean = try {
+        start()
+        true
+    } catch (e: RuntimeException) {
+        onFailure(e)
+        false
     }
 }

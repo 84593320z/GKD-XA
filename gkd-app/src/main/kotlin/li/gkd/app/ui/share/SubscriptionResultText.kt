@@ -21,20 +21,24 @@ val SubscriptionResult.message: String?
         }
 
         is SubscriptionResult.Failure -> when (reason) {
-            SubscriptionResult.FailureReason.DeleteData -> detailMessage(UiStrings.subscription_data_delete_failed, detail)
+            SubscriptionResult.FailureReason.DeleteData -> detailMessage(UiStrings.subscription_data_delete_failed)
             SubscriptionResult.FailureReason.DeleteFile ->
-                detailMessage(UiStrings.subscription_file_delete_cancelled, detail)
+                detailMessage(UiStrings.subscription_file_delete_cancelled)
             SubscriptionResult.FailureReason.DuplicateUrl -> UiStrings.subscription_duplicate_link
             SubscriptionResult.FailureReason.InvalidUrl -> UiStrings.subscription_invalid_link
-            SubscriptionResult.FailureReason.Download -> detailMessage(UiStrings.subscription_file_download_failed, detail)
-            SubscriptionResult.FailureReason.Parse -> detailMessage(UiStrings.subscription_file_parsing_failed, detail)
+            SubscriptionResult.FailureReason.PublicHttp -> UiStrings.subscription_public_http_forbidden
+            SubscriptionResult.FailureReason.Changed -> UiStrings.subscription_content_conflict
+            SubscriptionResult.FailureReason.Download -> detailMessage(UiStrings.subscription_file_download_failed)
+            SubscriptionResult.FailureReason.Parse -> detailMessage(UiStrings.subscription_file_parsing_failed)
             SubscriptionResult.FailureReason.AlreadyExists -> UiStrings.subscription_exists
             SubscriptionResult.FailureReason.IdMismatch -> UiStrings.subscription_id_mismatched
             SubscriptionResult.FailureReason.InvalidId -> UiStrings.subscription_id_reserved(detail)
-            SubscriptionResult.FailureReason.Save -> detailMessage(UiStrings.subscription_file_save_failed, detail)
+            SubscriptionResult.FailureReason.Save -> detailMessage(UiStrings.subscription_file_save_failed)
             SubscriptionResult.FailureReason.NetworkUnavailable -> UiStrings.network_unavailable
         }
     }
 
-private fun detailMessage(message: String, detail: String?): String =
-    if (detail.isNullOrBlank()) message else "$message\n$detail"
+private fun SubscriptionResult.Failure.detailMessage(message: String): String {
+    val hint = cause?.let { safeUiErrorMessage(it, fallback = "") }
+    return if (hint.isNullOrBlank()) message else "$message\n$hint"
+}

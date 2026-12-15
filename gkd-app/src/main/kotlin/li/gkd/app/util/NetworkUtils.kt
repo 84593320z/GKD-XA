@@ -1,6 +1,9 @@
 package li.gkd.app.util
 
+import kotlinx.coroutines.CancellationException
 import li.gkd.app.text.UiStrings
+import li.gkd.app.ui.share.logUiError
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.util.ToastUtils.toast
 
 import java.net.Inet6Address
@@ -19,6 +22,7 @@ object NetworkUtils {
             ?.trimEnd('.')
             ?.lowercase()
             ?: return false
+        if (isNumericIpv4Shorthand(host)) return false
         if (
             host == "localhost" ||
             host.endsWith(".localhost") ||
@@ -50,12 +54,20 @@ object NetworkUtils {
                 (address is Inet6Address && (address.address[0].toInt() and 0xfe) == 0xfc)
     }
 
+    private fun isNumericIpv4Shorthand(host: String): Boolean =
+        host.all { it in '0'..'9' } ||
+                (host.startsWith("0x", ignoreCase = true) &&
+                        host.length > 2 &&
+                        host.drop(2).all { it.digitToIntOrNull(16) != null })
+
     fun getIpAddressInLocalNetwork(): List<String> {
         val networkInterfaces = try {
             NetworkInterface.getNetworkInterfaces().asSequence()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            // android.system.ErrnoException: getifaddrs failed: EACCES (Permission denied)
-            toast(UiStrings.network_host_failed_prefix + e.message)
+            logUiError("enumerate local interfaces", e)
+            toast(UiStrings.network_host_failed_prefix + safeUiErrorMessage(e, UiStrings.network_unavailable))
             return emptyList()
         }
         val localAddresses = networkInterfaces.flatMap {

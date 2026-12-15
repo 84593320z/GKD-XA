@@ -54,10 +54,6 @@ fun GkRuleControlDialog(
     onDismissRequest: () -> Unit,
 ) {
     val category = subscription.getCategory(group.name)
-    val categoryConfig = configuration.categoryConfigs.find {
-        it.subsId == subscription.id && it.categoryKey == category?.key
-    }
-    val categoryEnabled = RuleGroupPolicy.getCategoryEnabled(category, categoryConfig)
     val subscriptionEnabled = configuration.subsItems.find { it.id == subscription.id }?.enable != false
     val appName = subscription.apps.find { it.id == appId }?.name ?: appId.orEmpty()
     val otherRestrictions = buildList {
@@ -69,12 +65,6 @@ fun GkRuleControlDialog(
     val hasOtherRestrictions = otherRestrictions.isNotEmpty() || !control.canEnable
     // This view explains rule configuration, independently of app whitelists and service state.
     val ruleEnabled = subscriptionEnabled && appEnabled && control.configuredEnabled && !hasOtherRestrictions
-    val categorySource = when {
-        categoryConfig?.enable != null -> UiStrings.category_settings
-        categoryConfig != null -> UiStrings.category_use_group_default_description
-        category?.enable != null -> UiStrings.category_subscription_default
-        else -> UiStrings.category_use_group_default
-    }
     val steps = buildList {
         add(ControlStep(UiStrings.rule_control_subscription, switchLabel(subscriptionEnabled),
             subscription.name, stops = !subscriptionEnabled, blocked = !subscriptionEnabled,
@@ -90,13 +80,26 @@ fun GkRuleControlDialog(
             if (control.hasCustomSetting) UiStrings.rule_control_used else UiStrings.setting_follow_default,
             stops = control.hasCustomSetting,
             blocked = control.hasCustomSetting && !control.configuredEnabled, icon = switchIcon(control.setting.value)))
-        add(ControlStep(UiStrings.rule_control_category,
-            categoryEnabled?.let(::switchLabel) ?: UiStrings.category_use_group_default,
-            categorySource,
-            stops = categoryEnabled != null, blocked = categoryEnabled == false, icon = switchIcon(categoryEnabled)))
-        add(ControlStep(UiStrings.rule_group_default, switchLabel(group.enable ?: true),
+        if (group.requiresManualEnable != true) {
+            val categoryConfig = configuration.categoryConfigs.find {
+                it.subsId == subscription.id && it.categoryKey == category?.key
+            }
+            val categoryEnabled = RuleGroupPolicy.getCategoryEnabled(category, categoryConfig)
+            val categorySource = when {
+                categoryConfig?.enable != null -> UiStrings.category_settings
+                categoryConfig != null -> UiStrings.category_use_group_default_description
+                category?.enable != null -> UiStrings.category_subscription_default
+                else -> UiStrings.category_use_group_default
+            }
+            add(ControlStep(UiStrings.rule_control_category,
+                categoryEnabled?.let(::switchLabel) ?: UiStrings.category_use_group_default,
+                categorySource,
+                stops = categoryEnabled != null, blocked = categoryEnabled == false, icon = switchIcon(categoryEnabled)))
+        }
+        val groupDefault = if (group.requiresManualEnable == true) control.defaultEnabled else group.enable ?: true
+        add(ControlStep(UiStrings.rule_group_default, switchLabel(groupDefault),
             UiStrings.rule_group_default,
-            stops = true, blocked = group.enable == false, icon = switchIcon(group.enable ?: true)))
+            stops = true, blocked = !groupDefault, icon = switchIcon(groupDefault)))
     }
     val decidingIndex = steps.indexOfFirst { it.stops }
     val result = when {
@@ -171,7 +174,7 @@ private data class ControlStep(
     val appId: String? = null,
 )
 
-private fun switchLabel(enabled: Boolean) = if (enabled) UiStrings.action_turn_on else UiStrings.action_close
+private fun switchLabel(enabled: Boolean) = if (enabled) UiStrings.action_turn_on else UiStrings.action_turn_off
 
 private fun switchIcon(enabled: Boolean?): ImageVector = when (enabled) {
     true -> GkIcons.ToggleOn

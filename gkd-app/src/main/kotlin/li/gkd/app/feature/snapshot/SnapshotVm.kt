@@ -58,21 +58,28 @@ class SnapshotVm : BaseViewModel() {
     }
 
     suspend fun buildShareArchive(snapshot: Snapshot): File {
-        return SnapshotRepository.createArchive(snapshot.id, snapshot.appId, snapshot.activityId)
+        return SnapshotRepository.createArchive(
+            snapshot.id, snapshot.appId, snapshot.activityId, snapshot.capturedAt,
+        )
     }
 
     suspend fun buildUploadArchive(snapshot: Snapshot): SnapshotUploadArchive =
         SnapshotRepository.createUploadArchive(snapshot.id)
 
-    suspend fun saveScreenshotToAlbum(snapshot: Snapshot) = withContext(Dispatchers.IO) {
-        ImageUtils.save2Album(BitmapFactory.decodeFile(snapshot.screenshotFile.absolutePath))
+    suspend fun saveScreenshotToAlbum(snapshot: Snapshot): Boolean = withContext(Dispatchers.IO) {
+        val bitmap = BitmapFactory.decodeFile(snapshot.screenshotFile.absolutePath) ?: return@withContext false
+        ImageUtils.save2Album(bitmap)
     }
 
     suspend fun markUploaded(
         snapshot: Snapshot,
         githubAssetId: Int,
         screenshotModifiedAt: Long,
-    ): Boolean = SnapshotRepository.markUploaded(snapshot.id, githubAssetId, screenshotModifiedAt)
+        replaceExisting: Boolean = false,
+        screenshotSha256: String? = null,
+    ): Boolean = SnapshotRepository.markUploaded(
+        snapshot, githubAssetId, screenshotModifiedAt, replaceExisting, screenshotSha256,
+    )
 
     suspend fun replaceScreenshot(snapshot: Snapshot, newBytes: ByteArray): Boolean {
         return SnapshotRepository.replaceScreenshot(snapshot, newBytes)

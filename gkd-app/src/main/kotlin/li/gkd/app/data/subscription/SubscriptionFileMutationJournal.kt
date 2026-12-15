@@ -3,7 +3,9 @@ package li.gkd.app.data.subscription
 import kotlinx.serialization.Serializable
 import li.gkd.app.data.RawSubscription
 import li.gkd.app.util.json
+import java.io.DataInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
@@ -22,7 +24,8 @@ internal data class SubscriptionBodyChange(
 /**
  * One pending transaction under the repository's writer lock. Publish complete, fsynced bodies
  * before Room commits; the old and new mtimes then determine which files to publish on restart.
- * Immutable staged links keep recovery idempotent and avoid retaining every deleted body in RAM.
+ * Immutable, fsynced staged copies keep recovery idempotent and avoid retaining every deleted body
+ * in RAM. Hard links are never used: SELinux denies them to apps on Android.
  */
 internal class SubscriptionFileMutationJournal(
     private val root: File,
@@ -59,7 +62,7 @@ internal class SubscriptionFileMutationJournal(
                 val source = live(change.id, suffix)
                 if (!source.existsOnDisk()) return@filter false
                 source.requireRegularFile()
-                Files.createLink(before(preparing, change.id, suffix).toPath(), source.toPath())
+                durableCopy(source, before(preparing, change.id, suffix))
                 true
             }
             change.body?.let {
@@ -117,14 +120,17 @@ internal class SubscriptionFileMutationJournal(
                 live(entry.id, suffix) to source?.requireRegularFile()
             }
         }
-        val link = active.resolve("publish")
+        // The journal shares the live file system, so renaming a fsynced copy publishes atomically
+        // while the staged source stays untouched for a repeated recovery.
+        val publish = active.resolve("publish")
         files.forEach { (target, source) ->
             if (source == null) {
                 Files.deleteIfExists(target.toPath())
-            } else if (!target.existsOnDisk() || !Files.isSameFile(target.toPath(), source.toPath())) {
-                Files.deleteIfExists(link.toPath())
-                Files.createLink(link.toPath(), source.toPath())
-                Files.move(link.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            } else if (!target.hasSameContent(source)) {
+                // Never write through a leftover: older builds left it hard-linked to a staged body.
+                Files.deleteIfExists(publish.toPath())
+                durableCopy(source, publish)
+                Files.move(publish.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
             }
         }
         syncDirectory(root)
@@ -145,6 +151,36 @@ internal class SubscriptionFileMutationJournal(
             it.write(value.encodeToByteArray())
             it.fd.sync()
         }
+    }
+
+    private fun durableCopy(source: File, target: File) {
+        FileInputStream(source).use { input ->
+            FileOutputStream(target).use {
+                input.copyTo(it)
+                it.fd.sync()
+            }
+        }
+    }
+
+    private fun File.hasSameContent(other: File): Boolean {
+        if (!Files.isRegularFile(toPath(), NOFOLLOW_LINKS) || length() != other.length()) return false
+        val left = ByteArray(DEFAULT_BUFFER_SIZE)
+        val right = ByteArray(DEFAULT_BUFFER_SIZE)
+        DataInputStream(FileInputStream(this)).use { first ->
+            DataInputStream(FileInputStream(other)).use { second ->
+                var remaining = length()
+                while (remaining > 0) {
+                    val count = minOf(remaining, left.size.toLong()).toInt()
+                    first.readFully(left, 0, count)
+                    second.readFully(right, 0, count)
+                    for (index in 0 until count) {
+                        if (left[index] != right[index]) return false
+                    }
+                    remaining -= count
+                }
+            }
+        }
+        return true
     }
 
     private fun deleteStage(stage: File) {

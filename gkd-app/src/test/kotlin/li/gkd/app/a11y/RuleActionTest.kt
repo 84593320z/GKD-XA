@@ -3,6 +3,7 @@ package li.gkd.app.a11y
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import li.gkd.app.data.ActionResult
@@ -13,6 +14,8 @@ import org.junit.Test
 
 class RuleActionTest {
     private val hour = 3_600_000L
+
+    private fun RuleActionOutcome.performedResult() = (this as RuleActionOutcome.Performed).result
 
     @Test
     fun completionAfterResetCannotConsumeTheNewPagesQuotaCooldownOrDelay() = runBlocking {
@@ -29,7 +32,7 @@ class RuleActionTest {
         rule.resetState(++now)
         assertTrue(rule.checkDelayAt(now))
         complete(true)
-        assertTrue(requireNotNull(result.await()).result) // The physical action remains loggable.
+        assertTrue(result.await().performedResult().result) // The physical action remains loggable.
         assertEquals(RuleStatus.Status6, rule.statusAt(now))
         assertEquals(RuleStatus.StatusOk, rule.statusAt(now + 100))
     }
@@ -45,7 +48,7 @@ class RuleActionTest {
         }
         complete(true)
         complete(true)
-        assertTrue(requireNotNull(result.await()).result)
+        assertTrue(result.await().performedResult().result)
         assertEquals(RuleStatus.StatusOk, rule.statusAt(hour))
         assertTrue(rule.commitAction(rule.beginAction(), hour))
         assertEquals(RuleStatus.Status1, rule.statusAt(hour))
@@ -66,7 +69,7 @@ class RuleActionTest {
             pageIsCurrent = false
             rule.resetOnActivityChange(hour + 1, hour, wasMatching = true)
             complete(true)
-            assertTrue(requireNotNull(result.await()).result)
+            assertTrue(result.await().performedResult().result)
             assertEquals(policy, RuleStatus.Status1, rule.statusAt(hour + 2))
         }
     }
@@ -85,7 +88,7 @@ class RuleActionTest {
         }
         first.resetState(hour)
         complete(true)
-        assertTrue(requireNotNull(result.await()).result)
+        assertTrue(result.await().performedResult().result)
         assertEquals(RuleStatus.StatusOk, first.statusAt(hour)) // The reset shared cooldown stays clear.
         assertEquals(RuleStatus.Status1, second.statusAt(hour)) // The unchanged App quota counts the action.
     }
@@ -93,16 +96,16 @@ class RuleActionTest {
     @Test
     fun rejectedCancelledAndTimedOutGesturesDoNotChangeTheRealRule() = runBlocking {
         val rule = resolvedTestRules("[{matches:'*',actionMaximum:1,actionCd:86400000}]").single()
-        suspend fun action(submit: ((Boolean) -> Unit) -> Boolean): ActionResult? =
+        suspend fun action(submit: ((Boolean) -> Unit) -> Boolean): RuleActionOutcome =
             performRuleAction(rule, isCurrent = { true }, now = { hour }) {
                 ActionResult("clickCenter", awaitSubmittedAction(20, submit))
             }
-        assertFalse(requireNotNull(action { it(true); false }).result)
+        assertFalse(action { it(true); false }.performedResult().result)
         assertEquals(RuleStatus.StatusOk, rule.statusAt(hour))
-        assertFalse(requireNotNull(action { it(false); true }).result)
+        assertFalse(action { it(false); true }.performedResult().result)
         assertEquals(RuleStatus.StatusOk, rule.statusAt(hour))
         lateinit var lateCompletion: (Boolean) -> Unit
-        assertFalse(requireNotNull(action { lateCompletion = it; true }).result)
+        assertFalse(action { lateCompletion = it; true }.performedResult().result)
         lateCompletion(true)
         assertEquals(RuleStatus.StatusOk, rule.statusAt(hour))
     }
@@ -143,7 +146,7 @@ class RuleActionTest {
                 submitted = true
                 ActionResult("clickCenter", true)
             }
-            assertNull(result)
+            assertSame(RuleActionOutcome.AbortQuery, result)
             assertFalse(submitted)
             assertEquals(RuleStatus.StatusOk, rule.statusAt(hour))
         }
@@ -175,15 +178,15 @@ class RuleActionTest {
         }
 
         settings = Settings(false)
-        assertNull(submit(queued))
+        assertSame(RuleActionOutcome.AbortQuery, submit(queued))
         settings = settings.copy(enableMatch = true)
         assertEquals(original, settings)
-        assertNull(submit(queued))
+        assertSame(RuleActionOutcome.AbortQuery, submit(queued))
         releaseDelay.complete(Unit)
-        assertNull(delayedResult.await())
+        assertSame(RuleActionOutcome.AbortQuery, delayedResult.await())
         assertEquals(0, submissions)
         assertEquals(RuleStatus.StatusOk, rule.statusAt(hour))
-        assertTrue(requireNotNull(submit(MatchGeneration(settings, lease))).result)
+        assertTrue(submit(MatchGeneration(settings, lease)).performedResult().result)
         assertEquals(1, submissions)
     }
 
@@ -195,8 +198,91 @@ class RuleActionTest {
             calls++
             ActionResult("clickCenter", true)
         }
-        assertNull(result)
+        assertSame(RuleActionOutcome.AbortQuery, result)
         assertEquals(0, calls)
         assertEquals(RuleStatus.StatusOk, rule.statusAt(hour))
+    }
+
+    @Test
+    fun obsoleteSelectorResultCannotRegisterActionDelayForTheNextPage() {
+        val rule = resolvedTestRules("[{matches:'*',actionDelay:100}]").single()
+        rule.resetState(hour)
+        var scheduled = 0
+
+        val stale = prepareMatchedRule(
+            rule = rule,
+            isCurrent = { false },
+            now = { hour + 10 },
+            schedule = { scheduled++ },
+        )
+        assertEquals(MatchedRuleDecision.Outdated, stale)
+        assertEquals(0, scheduled)
+        assertEquals(RuleStatus.StatusOk, rule.statusAt(hour + 20))
+
+        val live = prepareMatchedRule(
+            rule = rule,
+            isCurrent = { true },
+            now = { hour + 30 },
+            schedule = { scheduled++ },
+        )
+        assertEquals(MatchedRuleDecision.Delayed, live)
+        assertEquals(1, scheduled)
+        assertEquals(RuleStatus.Status6, rule.statusAt(hour + 40))
+        assertEquals(RuleStatus.StatusOk, rule.statusAt(hour + 130))
+    }
+
+    @Test
+    fun ruleExpiringDuringTraversalLeavesTheNextRuleEligible() = runBlocking {
+        val rules = resolvedTestRules("""[
+          {key:1,matches:'*',matchTime:10},
+          {key:2,matches:'*',actionMaximum:1}
+        ]""")
+        rules.forEach { it.resetState(hour) }
+        val submitted = mutableListOf<Int?>()
+        for (rule in rules) {
+            assertEquals(RuleStatus.StatusOk, rule.statusAt(hour + 10))
+            val outcome = performRuleAction(rule, isCurrent = { true }, now = { hour + 11 }) {
+                submitted += rule.key
+                ActionResult("clickCenter", true)
+            }
+            when (outcome) {
+                RuleActionOutcome.SkipRule -> continue
+                RuleActionOutcome.AbortQuery -> fail("Only the first rule expired")
+                is RuleActionOutcome.Performed -> break
+            }
+        }
+        assertEquals(listOf(2), submitted)
+        assertEquals(RuleStatus.Status4, rules.first().statusAt(hour + 11))
+        assertEquals(RuleStatus.Status1, rules.last().statusAt(hour + 11))
+    }
+
+    @Test
+    fun stalePageOrGenerationStillAbortsWhenTheRuleAlsoExpired() = runBlocking {
+        val rule = resolvedTestRules("[{matches:'*',matchTime:10}]").single()
+        rule.resetState(hour)
+        for (current in listOf(false, true)) {
+            val outcome = performRuleAction(
+                rule,
+                now = { hour + 11 },
+                isCurrent = { current },
+                canSubmit = { !current },
+            ) { error("An invalid query must not submit") }
+            assertSame(RuleActionOutcome.AbortQuery, outcome)
+        }
+    }
+
+    @Test
+    fun cancellationDuringValidationPreventsSubmission() = runBlocking {
+        val rule = resolvedTestRules("[{matches:'*'}]").single()
+        var submitted = false
+        val action = async(start = CoroutineStart.UNDISPATCHED) {
+            performRuleAction(rule, isCurrent = { cancel(); true }, now = { hour }) {
+                submitted = true
+                ActionResult("clickCenter", true)
+            }
+        }
+        action.join()
+        assertTrue(action.isCancelled)
+        assertFalse(submitted)
     }
 }

@@ -66,8 +66,10 @@ The snackbar retains Miuix timing/swipe handling while letting full recovery
 instructions wrap and scroll instead of truncating after two lines.
 
 Android-only presentation text is resolved through `R.string` and
-`androidx.compose.ui.res.stringResource`. The original English and Chinese XML
-are unchanged and shared with synchronous notifications, as upstream intended.
+`androidx.compose.ui.res.stringResource`, shared with synchronous notifications.
+The original translations are retained: `values-en` holds the upstream English,
+and `values-zh` holds the upstream Chinese. The unqualified `values` catalog uses
+the same Chinese text as the host app’s fallback language.
 No generated Compose resource sources/runtime are needed. Common presentation
 resource-return types change from `StringResource` to Android resource-ID `Int`;
 this is not a multiplatform-compatible replacement for third-party callers.
@@ -89,13 +91,41 @@ this is not a multiplatform-compatible replacement for third-party callers.
   `lisonge`. Its original POM is retained in `UPSTREAM.pom`; the standard license
   text is retained in `LICENSE`. Upstream did not ship a LICENSE file at that
   tag, so this attribution is based on the official release metadata.
-- `UPSTREAM.sha256` records unmodified upstream hashes. `MODIFIED_FILES.txt`
-  records the 22 modified presentation/resource-adapter files (including two
-  test adapters), each of which carries a modification notice. All other
-  imported text files are byte-identical after CRLF is normalized to LF.
+- `UPSTREAM.sha256` retains all 88 original entries. Of these, 61 match after
+  CRLF-to-LF normalization. The other 27 carry modification notices and comprise
+  22 presentation/resource adapters (including two test adapters) and five
+  pairing patches. `MODIFIED_FILES.txt` records their local paths plus two
+  local pairing additions, for 29 entries in total.
 - Native API review used Miuix tag `v0.9.4`, commit
   `39c40f99844227b853f0049a0933b1f3ae6c00ba`. Miuix is an external Apache-2.0
   dependency, not copied into this module.
+
+## Local pairing changes
+
+- `PrivilegeAdbPairingService` promotes the first start before rechecking
+  notification access, cleans up rejected starts and handles system timeouts.
+  It checks the active owner and attachment before acting on a notification,
+  blocks further input during submission and keeps the current Stop action
+  available until dismissal begins. A failed or cancelled replacement restores
+  the previous owner's original deadline or resumes pending dismissal. A
+  controller stop cleans up notifications without sending a Stop event back.
+- `PrivilegeAdbPairingNotificationEvent.StartRejected` identifies a superseded
+  START by request generation. The controller only clears its running flag for
+  the matching request. Delayed cleanup also checks the generation before it
+  can stop a newer attachment, even when both requests have the same owner.
+- `PrivilegeAdbPairingNotificationFactory` gives each attachment a fresh action
+  URI and includes its owner ID in the service intents so old actions cannot
+  target a replacement notification, even for the same owner.
+- `PrivilegeUiAdbPairingActions` and `PrivilegeUiPairingSession` guard discovery,
+  input, submission and completion with a session deadline and operation IDs.
+  A second submission cannot cancel the first. Late cancellation preserves a
+  committed result and the coroutine completing post-pairing TCP setup.
+- The new `PrivilegePairingDeadline.kt` shares a ten-minute elapsed-time budget
+  between the controller and service. Restarts within a session and retries
+  retain the original start time. Checks at command and continuation boundaries
+  account for deep sleep even if a delayed callback has yet to run.
+  The new `PrivilegePairingDeadlineTest.kt` covers deadline, ownership, input,
+  duplicate submission and cancellation cases.
 
 ## Validation and remaining integration work
 
@@ -103,22 +133,31 @@ The following read-only audit does **not** invoke a build, test runner, device,
 permission launcher or authorization action:
 
 ```sh
-python3 gkd-priv-ui/tools/verify_fork.py
+python -B gkd-priv-ui/tools/verify_fork.py
 # Optional original-action-wiring comparison against the pinned checkout:
-python3 gkd-priv-ui/tools/verify_fork.py --upstream /path/to/priv-kit-0.20.0
+python -B gkd-priv-ui/tools/verify_fork.py --upstream /path/to/priv-kit-0.20.0
 ```
 
-It checks frozen upstream hashes; restores only presentation substitutions in
-`PrivilegeScaffold` to compare its full original source hash; rejects Material
-component imports; parses XML and resolves all referenced Android string IDs.
-With `--upstream`, it also compares action-dispatch reference counts.
+The verifier pins the upstream manifest and checks every imported file. It
+requires an exact inventory of the 29 local exceptions and checks each against
+a fixed local SHA-256 after CRLF-to-LF normalization. The five pairing patches
+also have explicit upstream SHA-256 values. The two local additions have no
+upstream entries; any other unlisted Kotlin source whose path identifies it as
+pairing-related is rejected. The inventory excludes the separate local Miuix
+helpers and contrast test. The default strings must match the upstream Chinese
+catalog.
+
+The audit also reverses presentation substitutions in `PrivilegeScaffold` to
+compare its full original source hash, rejects Material component imports,
+parses XML and resolves referenced Android string IDs. With `--upstream`, it
+compares action-dispatch reference counts as well.
 
 Five selected upstream test files (25 tests) cover startup/cancel ownership,
 ADB/TCP/pairing presentation gates, tutorial routing, mode gating and
-permission-coordinator host/result ownership. Application-side Robolectric tests
-render only `PrivilegePreviewScaffold`, which uses in-memory simulated state.
-They do not instantiate the real permission host, create authorization requests
-or execute service-start actions.
+permission-coordinator host/result ownership. Application-side Robolectric
+tests render `PrivilegePreviewScaffold` with simulated state and exercise the
+pairing notification service with a shadow Android runtime. These tests never
+launch a permission prompt, run ADB discovery or submit pairing credentials.
 
 See `docs/miuix-ui-review.md` for final build/test results and explicitly
 unverified physical-device behavior. This static audit alone does not establish

@@ -7,12 +7,42 @@ on:
 permissions:
   contents: read
 
+# Emergency latest reconciliation must work even without a checkout. Match the same
+# three numeric components as release_metadata.py, including its leading-zero rule.
+env:
+  FORMAL_TAG_PATTERN: '^v(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){2}$'
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  release-state:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      state: ${{ steps.state.outputs.state }}
+    steps:
+      - name: Check whether tag is already published
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          state=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -er --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] |
+              if length == 0 then "missing"
+              elif length != 1 then error("Multiple releases for tag")
+              elif .[0].draft == true then "draft"
+              elif .[0].draft == false then "published"
+              else error("Unknown release state") end')
+          echo "state=$state" >> "$GITHUB_OUTPUT"
   build:
+    needs: release-state
+    if: needs.release-state.outputs.state != 'published'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -36,18 +66,26 @@ jobs:
           packages: 'platform-tools platforms;android-37.0 platforms;android-37.2 build-tools;37.0.0'
       - name: Require release tag to target a commit on main
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           TAG_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$TAG_COMMIT"
           test "$(git describe --tags --exact-match)" = "$TAG"
-          git fetch --no-tags --unshallow origin +refs/heads/main:refs/remotes/origin/main
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 --wrap=0)
+          git_auth() {
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git "$@"
+          }
+          git_auth fetch --no-tags --unshallow origin +refs/heads/main:refs/remotes/origin/main
           git merge-base --is-ancestor "$TAG_COMMIT" refs/remotes/origin/main
       - name: Validate tagged source metadata
         env:
           TAG: ${{ github.ref_name }}
-        run: python3 scripts/release_metadata.py validate --tag "$TAG"
+        run: python3 scripts/release_metadata.py validate --tag "$TAG" --require-unpromoted
       - name: Run all regression gates before loading signing secrets
         run: |
           python3 -B -m unittest discover -s scripts -p "test_*.py"
@@ -65,7 +103,20 @@ jobs:
           pnpm --dir gkd-selector type-check
           pnpm --dir gkd-selector test:node
       - name: Build optimized verification APK without release credentials
-        run: ./gradlew gkd-app:assembleGkdPerf --no-configuration-cache --stacktrace
+        run: ./gradlew --dependency-verification=strict gkd-app:assembleGkdPerf --no-configuration-cache --stacktrace
+      - name: Build unsigned release APK and mapping without signing credentials
+        env:
+          GKD_ALLOW_UNSIGNED_RELEASE_BUILD: "true"
+        run: |
+          ./gradlew --dependency-verification=strict gkd-app:assembleGkdRelease --no-configuration-cache --stacktrace
+          mkdir -p release-unsigned
+          cp gkd-app/build/outputs/apk/gkd/release/gkd-app-gkd-release-unsigned.apk release-unsigned/gkd-release-unsigned.apk
+          cp gkd-app/build/outputs/mapping/gkdRelease/mapping.txt release-unsigned/mapping.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-unsigned
+          path: release-unsigned/
+          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -78,7 +129,9 @@ jobs:
           if-no-files-found: warn
 
   sign:
-    needs: build
+    needs: [build, release-state]
+    if: needs.release-state.outputs.state != 'published'
+    # needs are combined above
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: android-release
@@ -102,13 +155,16 @@ jobs:
         with:
           distribution: zulu
           java-version: '21'
-      - uses: gradle/actions/setup-gradle@4c125117fe7c5aed11272ec4213f602f012f89f2 # v5
       - name: Set up Android SDK API 37.2 and Build Tools
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           accept-android-sdk-licenses: true
           packages: 'platform-tools platforms;android-37.0 platforms;android-37.2 build-tools;37.0.0'
-      - name: Build and sign with the repository release key
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-unsigned
+          path: release-unsigned
+      - name: Sign the prebuilt APK with the repository release key
         env:
           GKD_STORE_FILE_BASE64: ${{ secrets.GKD_STORE_FILE_BASE64 }}
           GKD_STORE_PASSWORD: ${{ secrets.GKD_STORE_PASSWORD }}
@@ -124,11 +180,13 @@ jobs:
           trap 'rm -f "$GKD_STORE_FILE"' EXIT
           umask 077
           printf '%s' "$GKD_STORE_FILE_BASE64" | base64 --decode > "$GKD_STORE_FILE"
-          bash ./gradlew gkd-app:assembleGkdRelease --no-configuration-cache --stacktrace
-      - name: Verify and package the exact signed APK
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" sign --ks "$GKD_STORE_FILE" --ks-key-alias "$GKD_KEY_ALIAS" --ks-pass env:GKD_STORE_PASSWORD --key-pass env:GKD_KEY_PASSWORD --out release-unsigned/gkd-release-signed.apk release-unsigned/gkd-release-unsigned.apk
+      - name: Verify and package the exact signed APK and mapping
         env:
           TAG: ${{ github.ref_name }}
-        run: python3 scripts/release_metadata.py package --tag "$TAG" --apk gkd-app/build/outputs/apk/gkd/release/gkd-app-gkd-release.apk
+        run: |
+          python3 scripts/release_metadata.py package --tag "$TAG" --apk release-unsigned/gkd-release-signed.apk \
+            --mapping release-unsigned/mapping.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release
@@ -136,15 +194,32 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: sign
+    needs: [build, sign, release-state]
+    if: always() && (needs.release-state.outputs.state == 'published' || (needs.build.result == 'success' && needs.sign.result == 'success'))
+    # needs are combined above
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
+      pull-requests: write
+    # Serialize publication and reconciliation so no newer release lands between the query and pointer write.
+    concurrency:
+      group: release-latest-pointer-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Resolve the channel from the validated release tag
+        id: channel
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          channel=$(python3 scripts/release_metadata.py channel --tag "$TAG")
+          echo "name=$channel" >> "$GITHUB_OUTPUT"
+          echo "branch=release-metadata-$channel" >> "$GITHUB_OUTPUT"
       - name: Check whether the tag is already published
         id: release-state
         env:
@@ -167,18 +242,57 @@ jobs:
         with:
           name: release
           path: release
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          path: metadata-main
+          persist-credentials: false
+      - name: Reject publication while a release metadata PR is pending
+        if: steps.release-state.outputs.state != 'published'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          pending=$(python3 scripts/release_metadata.py pending-metadata-prs --repo "$GH_REPO")
+          if [[ "$pending" != 0 ]]; then
+            echo "Merge the pending release metadata PR before publishing another version" >&2
+            exit 1
+          fi
+      - name: Revalidate versionCode against current main before publication
+        if: steps.release-state.outputs.state != 'published'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 --wrap=0)
+          git_auth() {
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git "$@"
+          }
+          git_auth -C metadata-main fetch --quiet --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git -C metadata-main checkout --quiet --detach refs/remotes/origin/main
+          python3 scripts/release_metadata.py validate-live --check-published --repo "$GH_REPO" --tag "$TAG" --live-root metadata-main
       - name: Publish a draft with verified release assets
         if: steps.release-state.outputs.state == 'missing' || steps.release-state.outputs.state == 'draft'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          TAG_COMMIT: ${{ github.sha }}
           RELEASE_STATE: ${{ steps.release-state.outputs.state }}
+          CHANNEL: ${{ steps.channel.outputs.name }}
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TAG_COMMIT"
+          jq -e --arg tag "$TAG" --arg commit "$TAG_COMMIT" '.tag == $tag and .commit == $commit' release/release-manifest.json >/dev/null
           (cd release && sha256sum --check SHA256SUMS)
           if [[ "$RELEASE_STATE" == missing ]]; then
-            gh release create "$TAG" --verify-tag --draft --title "GKD-XA $TAG" --notes-file release/RELEASE_NOTES.md
+            gh release create "$TAG" --verify-tag --draft --latest=false --title "GKD-XA $TAG" --notes-file release/RELEASE_NOTES.md
           fi
           draft_id() {
             gh release view "$TAG" --json databaseId,isDraft |
@@ -195,6 +309,9 @@ jobs:
           read_assets() {
             gh api --paginate --slurp "repos/$GH_REPO/releases/$release_id/assets?per_page=100" | jq -ce '[.[][]]'
           }
+          reject_extra_apks() {
+            python3 scripts/release_metadata.py validate-draft-apks --tag "$TAG" <<< "$1"
+          }
           asset_state() {
             local file=$1 sum size
             sum=$(sha256sum -- "$file") || return
@@ -203,13 +320,24 @@ jobs:
               [.[] | select(.name == $name)] |
               if length == 0 then "missing"
               elif length == 1 and .[0].state == "uploaded" and .[0].size == $size and .[0].digest == $digest then "verified"
-              else error("Existing release asset differs or is incomplete: " + $name) end' <<< "$remote_assets"
+              else "invalid" end' <<< "$remote_assets"
           }
-          files=("release/GKD-XA-$TAG.apk" release/SHA256SUMS release/release-manifest.json release/stable.json release/beta.json)
+          files=("release/GKD-XA-$TAG.apk" "release/mapping-$TAG.txt" release/SHA256SUMS release/release-manifest.json release/stable.json release/beta.json)
           remote_assets=$(read_assets)
+          reject_extra_apks "$remote_assets"
           missing=()
           for file in "${files[@]}"; do
             state=$(asset_state "$file")
+            if [[ "$state" == invalid ]]; then
+              require_draft
+              while read -r asset_id; do
+                [[ -n "$asset_id" ]] || continue
+                require_draft
+                gh api --method DELETE "repos/$GH_REPO/releases/assets/$asset_id"
+              done < <(jq -r --arg name "${file##*/}" '[.[] | select(.name == $name)][]?.id' <<< "$remote_assets")
+              remote_assets=$(read_assets)
+              state=missing
+            fi
             if [[ "$state" == missing ]]; then missing+=("$file"); fi
           done
           if (( ${#missing[@]} > 0 )); then
@@ -225,50 +353,303 @@ jobs:
               exit 1
             fi
           done
+          remote_assets=$(read_assets)
+          reject_extra_apks "$remote_assets"
+          for file in "${files[@]}"; do
+            if [[ "$(asset_state "$file")" != verified ]]; then
+              echo "Verified asset changed before publication: $file" >&2
+              exit 1
+            fi
+          done
+          # Recheck mutable main metadata immediately before making this release public.
+          pending=$(python3 scripts/release_metadata.py pending-metadata-prs --repo "$GH_REPO")
+          if [[ "$pending" != 0 ]]; then
+            echo "Merge the pending release metadata PR before publishing another version" >&2
+            exit 1
+          fi
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 --wrap=0)
+          git_auth() {
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git "$@"
+          }
+          git_auth -C metadata-main fetch --quiet --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git -C metadata-main checkout --quiet --detach refs/remotes/origin/main
+          python3 scripts/release_metadata.py validate-live --check-published --repo "$GH_REPO" --tag "$TAG" --live-root metadata-main
+          remote_assets=$(read_assets)
+          reject_extra_apks "$remote_assets"
+          for file in "${files[@]}"; do
+            if [[ "$(asset_state "$file")" != verified ]]; then
+              echo "Verified asset changed before publication: $file" >&2
+              exit 1
+            fi
+          done
           require_draft
-          if [[ "$TAG" == *beta* ]]; then
-            gh release edit "$TAG" --draft=false --prerelease
+          # --verify-tag checks existence only. Peel the freshly fetched remote tag, never a cached local ref.
+          git_auth fetch --quiet --no-tags --depth=1 origin "refs/tags/$TAG"
+          remote_commit=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          if [[ "$remote_commit" != "$TAG_COMMIT" ]]; then
+            echo "Release tag $TAG no longer points to the verified commit" >&2
+            exit 1
+          fi
+          if [[ "$CHANNEL" == beta ]]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
           else
-            gh release edit "$TAG" --draft=false --latest
+            gh release edit "$TAG" --draft=false --prerelease=false --latest=false
           fi
       - name: Read the published release and its manifest
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          CHANNEL: ${{ steps.channel.outputs.name }}
         run: |
           set -euo pipefail
           encoded_tag=$(jq -nr --arg tag "$TAG" '$tag | @uri')
           gh api "repos/$GH_REPO/releases/tags/$encoded_tag" > "$RUNNER_TEMP/published-release.json"
           gh release download "$TAG" --pattern release-manifest.json --dir "$RUNNER_TEMP"
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: main
-          path: metadata-main
+          gh release download "$TAG" --pattern "$CHANNEL.json" --dir "$RUNNER_TEMP"
+          if jq -e 'has("mapping")' "$RUNNER_TEMP/release-manifest.json" > /dev/null; then
+            gh release download "$TAG" --pattern "mapping-$TAG.txt" --dir "$RUNNER_TEMP"
+          fi
       - name: Backfill only matching main channel metadata
+        id: backfill
         env:
           TAG: ${{ github.ref_name }}
+          CHANNEL: ${{ steps.channel.outputs.name }}
         run: |
           set -euo pipefail
           commit=$(git rev-parse HEAD)
           git -C metadata-main config user.name 'github-actions[bot]'
           git -C metadata-main config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python3 scripts/release_metadata.py backfill --root metadata-main --tag "$TAG" --commit "$commit" \
+            --manifest "$RUNNER_TEMP/release-manifest.json" --published-release "$RUNNER_TEMP/published-release.json" \
+            --channel-metadata "$RUNNER_TEMP/$CHANNEL.json"
+          if git -C metadata-main diff --quiet -- "version/$CHANNEL.json"; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git -C metadata-main add -- "version/$CHANNEL.json"
+          git -C metadata-main commit -m 'chore(version): bind channel metadata to verified release artifact'
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Re-evaluate the published channel candidate before PR mutation
+        id: metadata-candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          CHANNEL: ${{ steps.channel.outputs.name }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          highest=$(env -u GH_TOKEN python3 scripts/release_metadata.py highest --channel "$CHANNEL" --releases "$RUNNER_TEMP/releases.json")
+          if [[ "$TAG" != "$highest" ]]; then
+            echo "Skipping stale $CHANNEL metadata for $TAG; highest published tag is $highest"
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
+      - name: Push metadata update branch
+        if: steps.backfill.outputs.changed == 'true' && steps.metadata-candidate.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.channel.outputs.branch }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 --wrap=0)
+          unset GH_TOKEN
+          git_auth() {
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git "$@"
+          }
+          target=$(git -C metadata-main rev-parse HEAD)
+          unset remote_oid
+          push_once() {
+            local observed fetched
+            observed=$(git_auth -C metadata-main ls-remote --heads origin "refs/heads/$BRANCH" | awk '{print $1}') || return 1
+            # A timed-out push may already have landed. Never renew the lease over a concurrent writer.
+            if [[ "$observed" == "$target" ]]; then return 0; fi
+            if [[ ${remote_oid+x} && "$observed" != "$remote_oid" ]]; then
+              echo "Metadata branch changed concurrently; refusing to overwrite it" >&2
+              return 2
+            fi
+            remote_oid=$observed
+            if [[ -n "$remote_oid" ]]; then
+              git_auth -C metadata-main fetch --no-tags origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || return 1
+              fetched=$(git -C metadata-main rev-parse "refs/remotes/origin/$BRANCH") || return 1
+              if [[ "$fetched" != "$remote_oid" ]]; then return 1; fi
+              if git -C metadata-main diff --quiet "$remote_oid" HEAD --; then
+                return 0
+              elif [[ $? != 1 ]]; then
+                return 1  # A failed comparison is not a known difference.
+              fi
+            fi
+            git_auth -C metadata-main push "--force-with-lease=refs/heads/$BRANCH:$remote_oid" origin "HEAD:refs/heads/$BRANCH" || return 1
+          }
           for attempt in 1 2 3; do
-            base=$(git -C metadata-main rev-parse HEAD)
-            python3 scripts/release_metadata.py backfill --root metadata-main --tag "$TAG" --commit "$commit" \
-              --manifest "$RUNNER_TEMP/release-manifest.json" --published-release "$RUNNER_TEMP/published-release.json"
-            if git -C metadata-main diff --quiet -- version/stable.json version/beta.json; then
-              exit 0
-            fi
-            git -C metadata-main add version/stable.json version/beta.json
-            git -C metadata-main commit -m 'chore(version): bind channel metadata to verified release artifact [skip ci]'
-            if git -C metadata-main push origin HEAD:refs/heads/main; then
-              exit 0
-            fi
-            # Never force-push or replay an old metadata diff. Recheck main's current channels.
-            git -C metadata-main fetch --no-tags origin refs/heads/main
-            if [[ "$(git -C metadata-main rev-parse FETCH_HEAD)" == "$base" || "$attempt" == 3 ]]; then
-              exit 1
-            fi
-            git -C metadata-main checkout --detach FETCH_HEAD
+            if push_once; then exit 0; elif [[ $? == 2 ]]; then exit 1; fi
+            echo "Metadata push attempt $attempt failed" >&2
+            if (( attempt < 3 )); then sleep "$attempt"; fi
           done
+          exit 1
+      - name: Create or update release metadata PR
+        if: steps.backfill.outputs.changed == 'true' && steps.metadata-candidate.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          CHANNEL: ${{ steps.channel.outputs.name }}
+          BRANCH: ${{ steps.channel.outputs.branch }}
+        run: |
+          set -euo pipefail
+
+          title="chore(version): publish verified $CHANNEL metadata for $TAG"
+          body="Release $TAG is already published and verified. This PR promotes its $CHANNEL channel metadata to main; review and merge under the repository branch-protection policy."
+          upsert_once() {
+            local open_pr
+            # Re-query on every attempt, including after create/edit returned an ambiguous failure.
+            open_pr=$(gh api --paginate --slurp "repos/$GH_REPO/pulls?state=open&per_page=100" |
+              jq -er --arg repo "$GH_REPO" --arg branch "$BRANCH" --arg title "$title" --arg body "$body" '[.[][] | select(.base.ref == "main" and .base.repo.full_name == $repo and .head.ref == $branch and .head.repo.full_name == $repo)] |
+                if length == 0 then "missing"
+                elif length != 1 then error("Multiple channel PRs")
+                elif .[0].title == $title and .[0].body == $body then "current"
+                else .[0].html_url end') || return 1
+            if [[ "$open_pr" == current ]]; then return 0; fi
+            if [[ "$open_pr" == missing ]]; then
+              gh pr create --repo "$GH_REPO" --base main --head "$BRANCH" --title "$title" --body "$body" || return 1
+            else
+              gh pr edit "$open_pr" --repo "$GH_REPO" --title "$title" --body "$body" || return 1
+            fi
+          }
+          for attempt in 1 2 3; do
+            if upsert_once; then exit 0; fi
+            echo "Metadata PR attempt $attempt failed" >&2
+            if (( attempt < 3 )); then sleep "$attempt"; fi
+          done
+          exit 1
+
+      - name: Close superseded legacy beta metadata PRs
+        if: steps.metadata-candidate.outputs.eligible == 'true' && steps.channel.outputs.name == 'beta'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          release_pages="$RUNNER_TEMP/beta-releases.json"
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > "$release_pages"
+          highest_beta=$(env -u GH_TOKEN python3 scripts/release_metadata.py highest --channel beta --releases "$release_pages")
+          if [[ "$TAG" != "$highest_beta" ]]; then
+            echo "Beta releases changed while preparing metadata; leaving legacy beta PRs open."
+            exit 0
+          fi
+          open_legacy_beta_prs=$(gh api --paginate --slurp "repos/$GH_REPO/pulls?state=open&per_page=100" |
+            env -u GH_TOKEN python3 scripts/release_metadata.py legacy-beta-metadata-prs --repo "$GH_REPO" --releases "$release_pages")
+          [[ -n "$open_legacy_beta_prs" ]] || exit 0
+          latest="$RUNNER_TEMP/beta.json"
+          main_metadata="$RUNNER_TEMP/main-beta.json"
+          replacement_metadata="$RUNNER_TEMP/replacement-beta.json"
+          metadata_matches_latest() {
+            env -u GH_TOKEN python3 scripts/release_metadata.py verify-beta-replacement --tag "$TAG" \
+              --published "$latest" --expected metadata-main/version/beta.json --candidate "$1"
+          }
+          fetch_channel_metadata() {
+            local ref=$1 destination=$2 content
+            content=$(gh api "repos/$GH_REPO/contents/version/beta.json?ref=$ref" | jq -er '.content') || return 1
+            printf '%s' "$content" | base64 --decode > "$destination" || return 1
+          }
+          promotion_ready=false
+          if fetch_channel_metadata main "$main_metadata" && metadata_matches_latest "$main_metadata"; then
+            promotion_ready=true
+          else
+            title="chore(version): publish verified beta metadata for $TAG"
+            body="Release $TAG is already published and verified. This PR promotes its beta channel metadata to main; review and merge under the repository branch-protection policy."
+            replacement_pr_head() {
+              gh api --paginate --slurp "repos/$GH_REPO/pulls?state=open&per_page=100" |
+                jq -er --arg repo "$GH_REPO" --arg title "$title" --arg body "$body" '
+                  [.[][] | select(.state == "open" and .draft == false and
+                    .base.ref == "main" and .base.repo.full_name == $repo and
+                    .head.ref == "release-metadata-beta" and .head.repo.full_name == $repo and
+                    .title == $title and .body == $body)] |
+                  if length == 1 then .[0].head.sha else empty end'
+            }
+            # Pin the document to the actual PR head, then confirm the PR has not moved or closed.
+            if replacement_head=$(replacement_pr_head) && [[ "$replacement_head" =~ ^[0-9a-f]{40}$ ]] &&
+                fetch_channel_metadata "$replacement_head" "$replacement_metadata" &&
+                metadata_matches_latest "$replacement_metadata" &&
+                confirmed_head=$(replacement_pr_head) && [[ "$confirmed_head" == "$replacement_head" ]]; then
+              promotion_ready=true
+            fi
+          fi
+          if [[ "$promotion_ready" != true ]]; then
+            echo "Cannot confirm latest beta metadata on main or in its replacement PR. Legacy PRs remain open; re-run after verification." >&2
+            exit 1
+          fi
+          while IFS= read -r number; do
+            [[ -n "$number" ]] || continue
+            gh pr close "$number" --repo "$GH_REPO" --comment "Superseded by the channel-wide release-metadata-beta proposal."
+          done <<< "$open_legacy_beta_prs"
+
+      - name: Reconcile latest after release transaction
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          reconcile_once() {
+            local formal_tags highest
+            formal_tags=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" | jq -r --arg pattern "$FORMAL_TAG_PATTERN" '.[][] | select(.draft == false and .prerelease == false) | .tag_name | select(test($pattern))') || return 1
+            highest=$(printf '%s\n' "$formal_tags" | sort -V | tail -n1) || return 1
+            if [[ -n "$highest" ]]; then
+              gh release edit "$highest" --latest || return 1
+            fi
+          }
+          for attempt in 1 2 3; do
+            if reconcile_once; then
+              exit 0
+            fi
+            echo "Latest-pointer reconciliation attempt $attempt failed" >&2
+            sleep "$attempt"
+          done
+          echo "Latest-pointer reconciliation failed after retries" >&2
+          exit 1
+  reconcile-latest:
+    needs: release
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Shares the repository lock with release publication; queue: max retains up to 100 pending jobs.
+    # Query live published formal tags only after acquiring the lock.
+    concurrency:
+      group: release-latest-pointer-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Set latest to the highest published formal release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          reconcile_once() {
+            local formal_tags highest
+            formal_tags=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" | jq -r --arg pattern "$FORMAL_TAG_PATTERN" '.[][] | select(.draft == false and .prerelease == false) | .tag_name | select(test($pattern))') || return 1
+            highest=$(printf '%s\n' "$formal_tags" | sort -V | tail -n1) || return 1
+            if [[ -n "$highest" ]]; then
+              gh release edit "$highest" --latest || return 1
+            fi
+          }
+          for attempt in 1 2 3; do
+            if reconcile_once; then
+              exit 0
+            fi
+            echo "Latest-pointer reconciliation attempt $attempt failed" >&2
+            sleep "$attempt"
+          done
+          echo "Latest-pointer reconciliation failed after retries" >&2
+          exit 1

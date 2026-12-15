@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -28,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -37,12 +40,16 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import li.gkd.app.MainViewModel
+import li.gkd.app.R
 import li.gkd.app.data.settings.AiConfig
 import li.gkd.app.data.settings.AiEndpointMode
 import li.gkd.app.store.AppStore.storeFlow
+import li.gkd.app.text.UiStrings
 import li.gkd.app.ui.component.GkIcon
 import li.gkd.app.ui.component.GkIconButton
 import li.gkd.app.ui.component.GkIcons
@@ -53,8 +60,10 @@ import li.gkd.app.ui.component.GkTextSwitch
 import li.gkd.app.ui.component.LabeledField
 import li.gkd.app.ui.component.PreferenceGroup
 import li.gkd.app.ui.component.TextSearchListDialog
+import li.gkd.app.ui.share.safeUiErrorLogSummary
 import li.gkd.app.util.AiProtocolOption
 import li.gkd.app.util.AiRuleGenerator
+import li.gkd.app.util.LogUtils
 import li.gkd.app.util.TimeUtils.throttle
 import li.gkd.app.util.ToastUtils.toast
 import li.gkd.app.util.findOption
@@ -73,9 +82,9 @@ fun AiProviderDetailPage(route: AiProviderDetailRoute) {
     val mainVm = MainViewModel.requireCurrent()
     val scope = rememberCoroutineScope()
     val store by storeFlow.collectAsStateWithLifecycle()
-    var createdId by remember { mutableStateOf<String?>(null) }
+    val pageState = viewModel<AiProviderDetailViewModel>()
 
-    val providerId = route.id ?: createdId
+    val providerId = route.id
     val provider = providerId?.let { id -> store.aiProviders.firstOrNull { it.id == id } }
 
     if (providerId != null && provider == null) {
@@ -84,16 +93,32 @@ fun AiProviderDetailPage(route: AiProviderDetailRoute) {
     }
 
     val isNew = provider == null
-    var tab by remember { mutableIntStateOf(0) }
-    var draft by remember(providerId) {
-        mutableStateOf(provider?.let(AiProviderDraft::of) ?: AiProviderDraft.new(route.protocol))
+    var tab by pageState.selectedTab
+    val draftState = pageState.draftState(route) {
+        provider?.let(AiProviderDraft::of) ?: AiProviderDraft.new(route.protocol)
     }
+    val originalProvider = pageState.originalProvider(route) { provider }
+    DisposableEffect(route, pageState) {
+        onDispose {
+            // Keep the draft when covered or rotating. A pop or a successful create retires it.
+            if (route !in mainVm.backStack) {
+                pageState.invalidateRequests(route)
+                pageState.discardNewDraft(route)
+            }
+        }
+    }
+    val draft by draftState
 
     GkPageScaffold(
-        title = if (isNew) "新建服务商" else draft.name.ifBlank { "服务商" },
+        title = when {
+            isNew -> stringResource(R.string.ai_provider_new)
+            draft.name.isBlank() -> stringResource(R.string.ai_provider_name)
+            else -> draft.name
+        },
         navigationIcon = {
             GkIconButton(
                 imageVector = GkIcons.ArrowBack,
+                contentDescription = stringResource(R.string.action_back),
                 onClick = { mainVm.popPage() },
             )
         },
@@ -107,7 +132,7 @@ fun AiProviderDetailPage(route: AiProviderDetailRoute) {
         ) {
             if (!isNew) {
                 TabRow(
-                    tabs = listOf("配置", "模型"),
+                    tabs = listOf(stringResource(R.string.ai_provider_tab_config), stringResource(R.string.ai_provider_tab_models)),
                     selectedTabIndex = tab,
                     onTabSelected = { tab = it },
                     modifier = Modifier
@@ -119,11 +144,12 @@ fun AiProviderDetailPage(route: AiProviderDetailRoute) {
                 if (isNew || tab == 0) {
                     AiProviderConfigTab(
                         provider = provider ?: AiConfig(),
-                        draft = draft,
+                        draftState = draftState,
+                        pageState = pageState,
+                        originalProvider = originalProvider,
                         isNew = isNew,
                         scope = scope,
-                        onDraftChange = { draft = it },
-                        onCreated = { createdId = it },
+                        route = route,
                         onRemoved = { mainVm.popPage() },
                     )
                 } else {
@@ -137,9 +163,13 @@ fun AiProviderDetailPage(route: AiProviderDetailRoute) {
 @Composable
 private fun MissingProviderPage(onBack: () -> Unit) {
     GkPageScaffold(
-        title = "AI 服务商",
+        title = stringResource(R.string.ai_provider_title),
         navigationIcon = {
-            GkIconButton(imageVector = GkIcons.ArrowBack, onClick = throttle(fn = onBack))
+            GkIconButton(
+                imageVector = GkIcons.ArrowBack,
+                contentDescription = stringResource(R.string.action_back),
+                onClick = throttle(fn = onBack),
+            )
         },
     ) { contentPadding ->
         Column(
@@ -150,14 +180,14 @@ private fun MissingProviderPage(onBack: () -> Unit) {
             verticalArrangement = Arrangement.Center,
         ) {
             Text(
-                text = "该服务商已被移除",
+                text = stringResource(R.string.ai_provider_removed),
                 style = MiuixTheme.textStyles.body2,
                 color = colorScheme.onSurfaceVariantSummary,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
             Spacer(modifier = Modifier.height(12.dp))
-            TextButton(text = "返回", onClick = throttle(fn = onBack))
+            TextButton(text = stringResource(R.string.action_back), onClick = throttle(fn = onBack))
         }
     }
 }
@@ -165,20 +195,23 @@ private fun MissingProviderPage(onBack: () -> Unit) {
 @Composable
 private fun AiProviderConfigTab(
     provider: AiConfig,
-    draft: AiProviderDraft,
+    draftState: MutableState<AiProviderDraft>,
+    pageState: AiProviderDetailViewModel,
+    originalProvider: AiConfig?,
     isNew: Boolean,
     scope: CoroutineScope,
-    onDraftChange: (AiProviderDraft) -> Unit,
-    onCreated: (String) -> Unit,
+    route: AiProviderDetailRoute,
     onRemoved: () -> Unit,
 ) {
     val mainVm = MainViewModel.requireCurrent()
+    // The page-scoped request can outlive this tab. Read the ViewModel's current draft on return.
+    var draft by draftState
     var apiKeyVisible by remember { mutableStateOf(false) }
     var headersExpanded by remember { mutableStateOf(false) }
     var showEndpointDlg by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
-    var testResult by remember { mutableStateOf<String?>(null) }
-    var status by remember { mutableStateOf<String?>(null) }
+    var testResult by remember { mutableStateOf<AiProviderFeedback?>(null) }
+    var status by remember { mutableStateOf<AiProviderFeedback?>(null) }
 
     val protocolOption = AiProtocolOption.objects.findOption(draft.protocol)
     // 预览实际会请求的模型列表地址（地址补全/Azure 路径都在 AiRuleGenerator 里算）
@@ -189,10 +222,10 @@ private fun AiProviderConfigTab(
         AiRuleGenerator.resolveModelsEndpoint(draft.apiUrl, draft.protocol)
     }
 
-    fun buildDraftProvider(): AiConfig = draft.toProvider(provider)
-
     fun update(transform: (AiProviderDraft) -> AiProviderDraft) {
-        onDraftChange(transform(draft))
+        val next = draft.edit(transform)
+        if (!next.sameTarget(draft)) pageState.invalidateRequests(route)
+        draft = next
         // 任何一次改动都让上一次测试结果失效
         testResult = null
     }
@@ -200,7 +233,7 @@ private fun AiProviderConfigTab(
     if (showEndpointDlg) {
         TextSearchListDialog(
             onDismiss = { showEndpointDlg = false },
-            title = "端点模式",
+            title = stringResource(R.string.ai_provider_endpoint_mode),
             selectedText = AiEndpointMode.labels[draft.endpointMode],
             textList = listOf(AiEndpointMode.CHAT, AiEndpointMode.RESPONSES).map { mode ->
                 AiEndpointMode.labels[mode]!! to { update { it.copy(endpointMode = mode) } }
@@ -210,14 +243,14 @@ private fun AiProviderConfigTab(
 
     LazyColumn(modifier = Modifier.fillMaxSize()) {
         item(key = "connection") {
-            AiSection(title = "连接配置") {
+            AiSection(title = stringResource(R.string.ai_provider_connection_config)) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    FieldLabel("名称")
+                    FieldLabel(stringResource(R.string.ai_provider_name_label))
                     TextField(
                         value = draft.name,
                         onValueChange = { v -> update { it.copy(name = v) } },
                         modifier = Modifier.fillMaxWidth(),
-                        label = "例如 DeepSeek 官方",
+                        label = stringResource(R.string.ai_provider_example_name),
                         useLabelAsPlaceholder = true,
                         singleLine = true,
                     )
@@ -239,7 +272,7 @@ private fun AiProviderConfigTab(
                             value = draft.apiKey,
                             onValueChange = { v -> update { it.copy(apiKey = v) } },
                             modifier = Modifier.weight(1f),
-                            label = "请输入 API Key",
+                            label = stringResource(R.string.ai_provider_api_key_prompt),
                             useLabelAsPlaceholder = true,
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -253,10 +286,10 @@ private fun AiProviderConfigTab(
                         GkSizedIconButton(
                             size = 48.dp,
                             iconSize = 24.dp,
-                            onClickLabel = if (apiKeyVisible) "隐藏 API Key" else "显示 API Key",
+                            onClickLabel = if (apiKeyVisible) stringResource(R.string.ai_provider_hide_api_key) else stringResource(R.string.ai_provider_show_api_key),
                             onClick = { apiKeyVisible = !apiKeyVisible },
                             imageVector = if (apiKeyVisible) GkIcons.VisibilityOff else GkIcons.Visibility,
-                            contentDescription = "显示/隐藏 API Key",
+                            contentDescription = stringResource(R.string.ai_provider_toggle_api_key),
                         )
                     }
                     if (draft.isAnthropic) {
@@ -275,64 +308,79 @@ private fun AiProviderConfigTab(
                 if (!draft.isAnthropic) {
                     AiRowDivider(hasLeading = false)
                     AiPickerRow(
-                        title = "端点模式",
+                        title = stringResource(R.string.ai_provider_endpoint_mode),
                         value = AiEndpointMode.labels[draft.endpointMode] ?: draft.endpointMode,
                         summary = if (draft.endpointMode == AiEndpointMode.RESPONSES) {
-                            "调用 /responses，只带 temperature 与 max_output_tokens"
+                            stringResource(R.string.ai_provider_responses_summary)
                         } else {
-                            "调用 /chat/completions，支持 top_p 与 system 消息"
+                            stringResource(R.string.ai_provider_chat_summary)
                         },
                         onClick = { showEndpointDlg = true },
                     )
                 }
                 AiRowDivider(hasLeading = false)
                 BasicComponent(
-                    title = if (testing) "测试连接中…" else "测试连接",
-                    summary = "读取 $modelsEndpoint，并把返回的模型合并进模型列表",
+                    title = if (testing) stringResource(R.string.ai_provider_test_loading) else stringResource(R.string.ai_provider_test_connection),
+                    summary = stringResource(R.string.ai_provider_test_connection_summary, modelsEndpoint),
                     enabled = !testing,
                     onClick = throttle {
                         val error = draft.validationError()
                         if (error != null) {
-                            testResult = "校验未通过：$error"
+                            testResult = AiProviderFeedback(UiStrings.ai_provider_api_error(UiStrings.ai_provider_validation_label, error), isError = true)
                             return@throttle
                         }
                         testing = true
                         testResult = null
-                        val config = buildDraftProvider()
+                        val config = draft.toProvider(provider)
+                        val requestToken = pageState.requestToken(route)
+                        fun isCurrentRequest() = route in mainVm.backStack &&
+                            pageState.isCurrentRequest(route, requestToken)
                         scope.launchLogged {
-                            AiRuleGenerator.fetchModels(config)
-                                .onSuccess { remote ->
-                                    val (merged, added) = mergeAiModels(config.models, remote)
-                                    if (!isNew) {
-                                        AiProviders.mutate(provider.id) { it.copy(models = merged) }
+                            try {
+                                AiRuleGenerator.fetchModels(config)
+                                    .onSuccess { remote ->
+                                        val added = draft.applyTestModels(
+                                            request = config,
+                                            original = provider.takeUnless { isNew },
+                                            remote = remote,
+                                            updateDraft = { draft = it },
+                                            isCurrentSession = ::isCurrentRequest,
+                                        )
+                                        if (!isCurrentRequest() || !draft.matches(config)) return@onSuccess
+                                        testResult = if (added == null) {
+                                            AiProviderFeedback(UiStrings.ai_provider_save_error, isError = true)
+                                        } else if (remote.isEmpty()) {
+                                            AiProviderFeedback(UiStrings.ai_provider_models_empty_response)
+                                        } else {
+                                            AiProviderFeedback(UiStrings.ai_provider_test_success(remote.size, added))
+                                        }
+                                    }.onFailure { e ->
+                                        if (e is CancellationException) throw e
+                                        if (!isCurrentRequest() || !draft.matches(config)) return@onFailure
+                                        LogUtils.d("AI provider connection test failed", safeUiErrorLogSummary(e))
+                                        testResult = aiProviderFailureFeedback(UiStrings.ai_provider_connection_failed, e)
                                     }
-                                    testResult = if (remote.isEmpty()) {
-                                        "接口未返回模型列表"
-                                    } else {
-                                        "连接成功：远端 ${remote.size} 个，新增 $added"
-                                    }
-                                }.onFailure { e ->
-                                    testResult = "连接失败：${AiRuleGenerator.analyzeConnectionError(e)}（${e.message}）"
-                                }
-                            testing = false
+                            } finally {
+                                testing = false
+                            }
                         }
                     },
                 )
-                testResult?.let { message ->
+                testResult?.let { result ->
                     AiHint(
-                        text = message,
-                        error = message.startsWith("校验未通过") || message.startsWith("连接失败"),
+                        text = result.text,
+                        error = result.isError,
                     )
                 }
             }
         }
 
         item(key = "headers") {
-            AiSection(title = "自定义请求头") {
+            AiSection(title = stringResource(R.string.ai_provider_headers)) {
                 val rotation by animateFloatAsState(if (headersExpanded) 180f else 0f)
                 BasicComponent(
-                    title = if (draft.headers.isEmpty()) "未设置" else "已设置 ${draft.headers.size} 项",
-                    summary = "会先于认证头写入，因此 Authorization / x-api-key 仍以 API Key 为准。",
+                    title = if (draft.headers.isEmpty()) stringResource(R.string.not_configured) else stringResource(R.string.ai_provider_headers_count, draft.headers.size),
+                    summary = stringResource(R.string.ai_provider_headers_summary),
                     onClick = throttle { headersExpanded = !headersExpanded },
                     endActions = {
                         GkIcon(
@@ -372,7 +420,7 @@ private fun AiProviderConfigTab(
                     }
                     AiRowDivider(hasLeading = false)
                     BasicComponent(
-                        title = "添加请求头",
+                        title = stringResource(R.string.ai_provider_headers_add),
                         endActions = { GkIcon(imageVector = GkIcons.Add) },
                         onClick = throttle { update { it.copy(headers = it.headers + AiHeaderDraft()) } },
                     )
@@ -381,27 +429,27 @@ private fun AiProviderConfigTab(
         }
 
         item(key = "preferences") {
-            AiSection(title = "偏好与提示词") {
+            AiSection(title = stringResource(R.string.ai_provider_preferences)) {
                 GkTextSwitch(
-                    title = "启用此服务商",
-                    subtitle = "停用后不参与快照自动生成",
+                    title = stringResource(R.string.ai_provider_enable),
+                    subtitle = stringResource(R.string.ai_provider_enable_summary),
                     checked = draft.enabled,
                     onCheckedChange = { v -> update { it.copy(enabled = v) } },
                 )
                 AiRowDivider(hasLeading = false)
                 Column(modifier = Modifier.padding(16.dp)) {
-                    FieldLabel("系统提示词")
+                    FieldLabel(stringResource(R.string.ai_provider_system_prompt))
                     TextField(
                         value = draft.systemPrompt,
                         onValueChange = { v -> update { it.copy(systemPrompt = v) } },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp),
                         minLines = 3,
                         maxLines = 6,
-                        label = "追加在内置提示词之前",
+                        label = stringResource(R.string.ai_provider_system_prompt_label),
                         useLabelAsPlaceholder = true,
                     )
                     AiHint(
-                        text = "留空则只使用内置的 gkd-rule-generator-prompt.md。",
+                        text = stringResource(R.string.ai_provider_system_prompt_hint),
                         contentPadding = PaddingValues(top = 8.dp),
                     )
                 }
@@ -409,31 +457,31 @@ private fun AiProviderConfigTab(
         }
 
         item(key = "params") {
-            AiSection(title = "生成参数") {
+            AiSection(title = stringResource(R.string.ai_provider_generation_parameters)) {
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                     LabeledField(
                         label = "Temperature",
                         value = draft.temperature,
                         onValueChange = { v -> update { it.copy(temperature = v) } },
-                        placeholder = "0 ~ 2，越大输出越随机",
+                        placeholder = stringResource(R.string.ai_provider_temperature_hint),
                         keyboardType = KeyboardType.Decimal,
                     )
                     LabeledField(
                         label = "Top P",
                         value = draft.topP,
                         onValueChange = { v -> update { it.copy(topP = v) } },
-                        placeholder = "0 ~ 1，通常与 Temperature 二选一",
+                        placeholder = stringResource(R.string.ai_provider_top_p_hint),
                         keyboardType = KeyboardType.Decimal,
                     )
                     LabeledField(
                         label = "Max Tokens",
                         value = draft.maxTokens,
                         onValueChange = { v -> update { it.copy(maxTokens = v) } },
-                        placeholder = "1 ~ ${AiProviderDraft.MAX_TOKENS_LIMIT}，规则 JSON 建议 4096",
+                        placeholder = stringResource(R.string.ai_provider_max_tokens_hint, AiProviderDraft.MAX_TOKENS_LIMIT),
                         keyboardType = KeyboardType.Number,
                     )
                     AiHint(
-                        text = "快照规则输出是结构化 JSON，Temperature 建议保持 0，可减少选择器漂移。",
+                        text = stringResource(R.string.ai_provider_generation_hint),
                         contentPadding = PaddingValues(vertical = 8.dp),
                     )
                 }
@@ -450,9 +498,9 @@ private fun AiProviderConfigTab(
             ) {
                 TextButton(
                     text = when {
-                        testing -> "处理中…"
-                        isNew -> "创建服务商"
-                        else -> "保存配置"
+                        testing -> stringResource(R.string.ai_provider_processing)
+                        isNew -> stringResource(R.string.ai_provider_create)
+                        else -> stringResource(R.string.ai_provider_save_config)
                     },
                     enabled = !testing,
                     modifier = Modifier.fillMaxWidth(),
@@ -460,30 +508,42 @@ private fun AiProviderConfigTab(
                     onClick = throttle {
                         val error = draft.validationError()
                         if (error != null) {
-                            status = "保存失败：$error"
+                            status = AiProviderFeedback(UiStrings.ai_provider_api_error(UiStrings.ai_provider_save_error, error), isError = true)
                             return@throttle
                         }
-                        val config = buildDraftProvider()
+                        // A replaced entry may still be visible during its exit transition.
+                        if (mainVm.topRoute != route) return@throttle
+                        pageState.invalidateRequests(route)
+                        val saved = route.saveDraft(
+                            draft,
+                            expectedProvider = originalProvider,
+                            replaceRoute = { mainVm.navigatePage(it, replaced = true) },
+                        )
+                        if (saved == null) {
+                            status = AiProviderFeedback(UiStrings.ai_provider_save_error, isError = true)
+                            return@throttle
+                        }
                         if (isNew) {
-                            onCreated(AiProviders.add(config))
-                            status = "已创建，切到「模型」页签拉取模型"
-                            toast("已创建服务商 ${config.name}")
+                            toast(UiStrings.ai_provider_created(draft.name.trim()))
                         } else {
-                            AiProviders.mutate(provider.id) { latest -> draft.toProvider(latest) }
-                            status = if (config.enabled) {
-                                "已保存"
+                            pageState.updateOriginalProvider(route, checkNotNull(saved))
+                            // Once saved, future model edits (including deletions) belong to the model tab.
+                            draft = draft.copy(pendingModels = emptyList())
+                            val message = if (draft.enabled) {
+                                UiStrings.ai_provider_saved
                             } else {
-                                "已保存，但该服务商处于停用状态"
+                                UiStrings.ai_provider_saved_disabled
                             }
-                            toast("AI 配置已保存")
+                            status = AiProviderFeedback(message)
+                            toast(UiStrings.ai_provider_config_saved)
                         }
                     },
                 )
-                status?.let { message ->
+                status?.let { result ->
                     Text(
-                        text = message,
+                        text = result.text,
                         style = MiuixTheme.textStyles.footnote2,
-                        color = if (message.startsWith("保存失败")) {
+                        color = if (result.isError) {
                             colorScheme.error
                         } else {
                             colorScheme.primary
@@ -503,15 +563,19 @@ private fun AiProviderConfigTab(
                             .fillMaxWidth()
                             .clickable(enabled = !testing) {
                                 scope.launch {
+                                    val name = provider.name.ifBlank { UiStrings.ai_provider_unnamed }
                                     if (!mainVm.dialogRequests.confirm(
-                                            title = "移除服务商",
-                                            text = "确定移除「${provider.name.ifBlank { "未命名" }}」？它的模型列表会一并删除。",
-                                            confirmText = "移除",
+                                            title = UiStrings.ai_provider_remove,
+                                            text = UiStrings.ai_provider_remove_confirmation(name),
+                                            confirmText = UiStrings.ai_provider_remove_action,
                                             error = true,
                                         )
                                     ) return@launch
-                                    AiProviders.remove(provider.id)
-                                    toast("已移除 ${provider.name.ifBlank { "未命名" }}")
+                                    if (!AiProviders.remove(checkNotNull(originalProvider))) {
+                                        status = AiProviderFeedback(UiStrings.ai_provider_save_error, isError = true)
+                                        return@launch
+                                    }
+                                    toast(UiStrings.ai_provider_remove_success(name))
                                     onRemoved()
                                 }
                             }
@@ -520,7 +584,7 @@ private fun AiProviderConfigTab(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "移除服务商",
+                            text = stringResource(R.string.ai_provider_remove),
                             style = MiuixTheme.textStyles.subtitle,
                             color = colorScheme.error,
                         )
@@ -548,21 +612,21 @@ private fun HeaderRow(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            FieldLabel("请求头名称")
+            FieldLabel(stringResource(R.string.ai_provider_header_name))
             TextField(
                 value = header.name,
                 onValueChange = onNameChange,
                 modifier = Modifier.fillMaxWidth(),
-                label = "名称，如 X-User-Agent",
+                label = stringResource(R.string.ai_provider_header_name_hint),
                 useLabelAsPlaceholder = true,
                 singleLine = true,
             )
-            FieldLabel("请求头取值")
+            FieldLabel(stringResource(R.string.ai_provider_header_value))
             TextField(
                 value = header.value,
                 onValueChange = onValueChange,
                 modifier = Modifier.fillMaxWidth(),
-                label = "值",
+                label = stringResource(R.string.ai_provider_header_value_label),
                 useLabelAsPlaceholder = true,
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -580,18 +644,18 @@ private fun HeaderRow(
             GkSizedIconButton(
                 size = 48.dp,
                 iconSize = 24.dp,
-                onClickLabel = "显示或隐藏取值",
+                onClickLabel = stringResource(R.string.ai_provider_header_value_toggle_action),
                 onClick = { visible = !visible },
                 imageVector = if (visible) GkIcons.VisibilityOff else GkIcons.Visibility,
-                contentDescription = "显示/隐藏取值",
+                contentDescription = stringResource(R.string.ai_provider_header_value_toggle),
             )
             GkSizedIconButton(
                 size = 48.dp,
                 iconSize = 24.dp,
-                onClickLabel = "删除该请求头",
+                onClickLabel = stringResource(R.string.ai_provider_header_remove),
                 onClick = throttle(fn = onRemove),
                 imageVector = GkIcons.Delete,
-                contentDescription = "删除",
+                contentDescription = stringResource(R.string.action_delete),
                 tint = colorScheme.error,
             )
         }

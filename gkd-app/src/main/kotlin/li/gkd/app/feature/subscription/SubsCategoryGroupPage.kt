@@ -142,7 +142,7 @@ fun SubsCategoryGroupPage(route: SubsCategoryGroupRoute) {
                         if (selectedMode) {
                             GkMultiSelectionActions(selection, selectableTargets, enabled = !busy) { dismiss ->
                                 GkBatchActionMenuItem(UiStrings.action_turn_on, dismiss, { updateGroups(selected, true) }, !busy)
-                                GkBatchActionMenuItem(UiStrings.action_close, dismiss, { updateGroups(selected, false) }, !busy)
+                                GkBatchActionMenuItem(UiStrings.action_turn_off, dismiss, { updateGroups(selected, false) }, !busy)
                                 GkBatchActionMenuItem(
                                     UiStrings.settings_reset_default, dismiss,
                                     { updateGroups(selected intersect state.overrideTargets, null) },

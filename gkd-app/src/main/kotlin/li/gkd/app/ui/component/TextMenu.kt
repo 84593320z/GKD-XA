@@ -3,6 +3,7 @@ package li.gkd.app.ui.component
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import li.gkd.app.util.Option
 import li.gkd.app.util.OptionMenuLabel
 import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
@@ -18,7 +19,7 @@ fun <T> TextMenu(
     option: Option<T>,
     onOptionChange: ((Option<T>) -> Unit),
 ) {
-    val items = remember(option.options) {
+    val items = remember(option.options, LocalConfiguration.current) {
         option.options.map { other ->
             if (other is OptionMenuLabel) other.menuLabel else other.label
         }

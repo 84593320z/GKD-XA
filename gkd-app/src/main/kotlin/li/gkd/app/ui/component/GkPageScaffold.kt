@@ -9,12 +9,13 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import li.gkd.app.store.AppStore.storeFlow
-import li.gkd.app.ui.component.effect.isRuntimeShaderSupported
+import li.gkd.app.ui.component.effect.rememberMiuixBlurEnabled
 import li.gkd.app.ui.share.LocalLayerBackdrop
 import li.gkd.app.ui.share.LocalMiuixBlurActive
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
@@ -94,7 +95,11 @@ fun GkPageScaffold(
     content: @Composable (PaddingValues) -> Unit,
 ) {
     val store by storeFlow.collectAsStateWithLifecycle()
-    val blurActive = enableContentBlur && store.enableMiuixBlur && isRuntimeShaderSupported()
+    val blurActive = rememberMiuixBlurEnabled(
+        contentBlurEnabled = enableContentBlur,
+        preference = store.miuixBlurPreference,
+
+    )
     val surfaceColor = MiuixTheme.colorScheme.surface
     val barColor = if (blurActive) Color.Transparent else surfaceColor
     val scrollBehavior = externalScrollBehavior ?: MiuixScrollBehavior()

@@ -31,7 +31,12 @@ data class SubsManageUiState(
     val refreshing: Boolean,
     val loadErrors: Map<Long, Exception>,
     val refreshErrors: Map<Long, Exception>,
-)
+) {
+    val localCreationError: Exception?
+        get() = refreshErrors[LOCAL_SUBS_ID]?.takeIf {
+            LOCAL_SUBS_ID !in subscriptions && subItems.none { it.id == LOCAL_SUBS_ID }
+        }
+}
 
 private fun buildSubsManageUiState(
     subItems: List<SubsItem>,
@@ -101,6 +106,10 @@ class SubsManageVm : BaseViewModel() {
         scope.launchUi {
             SubscriptionRepository.refresh().message?.let { toast(it) }
         }
+    }
+
+    fun retryLocalSubscription() {
+        scope.launchUi { SubscriptionRepository.ensureLocalSubscription() }
     }
 
     suspend fun deleteSubscriptions(ids: Set<Long>): SubscriptionResult =

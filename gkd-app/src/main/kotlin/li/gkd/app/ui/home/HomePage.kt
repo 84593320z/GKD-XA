@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -40,6 +41,7 @@ import li.gkd.app.text.UiStrings
 import li.gkd.app.ui.component.GkIcons
 import li.gkd.app.ui.component.PerfIcon
 import li.gkd.app.ui.component.effect.isRuntimeShaderSupported
+import li.gkd.app.ui.component.effect.rememberMiuixBlurEnabled
 import li.gkd.app.ui.component.rememberContentReady
 import li.gkd.app.ui.component.rememberNavTransitionRunning
 import li.gkd.app.ui.liquid.IosLiquidGlassNavigationBar
@@ -63,30 +65,32 @@ import top.yukonga.miuix.kmp.basic.Scaffold as MiuixScaffold
 
 sealed class BottomNavItem(
     val key: Int,
-    val label: String,
+    private val labelText: () -> String,
     val icon: ImageVector,
 ) {
+    val label: String get() = labelText()
+
     object Dashboard : BottomNavItem(
         key = 0,
-        label = UiStrings.home_title,
+        labelText = UiStrings::home_title,
         icon = PerfIcon.Home,
     )
 
     object SubsManage : BottomNavItem(
         key = 1,
-        label = UiStrings.subscription_title,
+        labelText = UiStrings::subscription_title,
         icon = PerfIcon.FormatListBulleted,
     )
 
     object AppList : BottomNavItem(
         key = 2,
-        label = UiStrings.apps_title,
+        labelText = UiStrings::apps_title,
         icon = PerfIcon.Apps,
     )
 
     object Settings : BottomNavItem(
         key = 3,
-        label = UiStrings.settings_title,
+        labelText = UiStrings::settings_title,
         icon = PerfIcon.Settings,
     )
 
@@ -162,7 +166,8 @@ fun HomePage() {
     }
 
     val store by storeFlow.collectAsStateWithLifecycle()
-    val appearance = homeAppearance(store.useFloatingNavBar, store.enableMiuixBlur,
+    val blurEnabled = rememberMiuixBlurEnabled(true, store.miuixBlurPreference)
+    val appearance = homeAppearance(store.useFloatingNavBar, blurEnabled,
         store.enableLiquidGlass, isRuntimeShaderSupported())
     // 返回转场（栈顶已回到首页）期间保持毛玻璃采样：否则底栏液态玻璃会在返回动画里
     // 先退化成普通模糊、落定后才恢复，肉眼可见断层。进二级页（首页被覆盖）仍降级，
@@ -403,7 +408,7 @@ private fun MiuixFloatingNavScaffold(
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth(),
                     ) {
-                        val barItems = remember(navItems) {
+                        val barItems = remember(navItems, LocalConfiguration.current) {
                             navItems.map { NavigationItem(label = it.label, icon = it.icon) }
                         }
                         if (liquidGlass) {

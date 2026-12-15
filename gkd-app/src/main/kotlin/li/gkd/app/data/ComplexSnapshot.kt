@@ -17,6 +17,7 @@ data class ComplexSnapshot(
     val gkdAppInfo: AppInfo? = selfAppInfo,
     val device: DeviceInfo = DeviceInfo(),
     val nodes: List<NodeInfo>,
+    override val capturedAt: Long? = null,
 ) : BaseSnapshot {
     fun toSnapshot(): Snapshot {
         return Snapshot(
@@ -26,6 +27,7 @@ data class ComplexSnapshot(
             screenHeight = screenHeight,
             screenWidth = screenWidth,
             isLandscape = isLandscape,
+            capturedAt = capturedAt,
         )
     }
 }

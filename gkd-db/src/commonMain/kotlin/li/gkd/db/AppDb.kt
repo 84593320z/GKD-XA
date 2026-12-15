@@ -13,7 +13,7 @@ import androidx.room3.migration.AutoMigrationSpec
 import kotlinx.serialization.json.Json
 
 @Database(
-    version = 16,
+    version = 18,
     entities = [
         SubsItem::class,
         Snapshot::class,
@@ -25,6 +25,7 @@ import kotlinx.serialization.json.Json
         SubsAppConfig::class,
         AppLastVisit::class,
         A11yEventLog::class,
+        PendingSettingsRestore::class,
     ],
     autoMigrations = [
         AutoMigration(from = 1, to = 2),
@@ -41,6 +42,8 @@ import kotlinx.serialization.json.Json
         AutoMigration(from = 12, to = 13),
         AutoMigration(from = 13, to = 14),
         AutoMigration(from = 15, to = 16, spec = Migration15To16Spec::class),
+        AutoMigration(from = 16, to = 17),
+        AutoMigration(from = 17, to = 18),
     ]
 )
 @ColumnTypeConverters(DbConverters::class)
@@ -56,6 +59,7 @@ abstract class AppDb : RoomDatabase() {
     abstract fun activityLogDao(): ActivityLog.ActivityLogDao
     abstract fun appLastVisitDao(): AppLastVisit.AppLastVisitDao
     abstract fun a11yEventLogDao(): A11yEventLog.A11yEventLogDao
+    abstract fun settingsRestoreDao(): PendingSettingsRestore.RestoreDao
 }
 
 @Suppress("KotlinNoActualForExpect")

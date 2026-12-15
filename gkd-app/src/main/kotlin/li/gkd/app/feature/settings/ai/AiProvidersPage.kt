@@ -24,6 +24,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -31,8 +32,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import li.gkd.app.MainViewModel
+import li.gkd.app.R
 import li.gkd.app.data.settings.AiConfig
 import li.gkd.app.store.AppStore.storeFlow
+import li.gkd.app.text.UiStrings
 import li.gkd.app.ui.component.GkIcon
 import li.gkd.app.ui.component.GkIconButton
 import li.gkd.app.ui.component.GkIcons
@@ -47,6 +50,7 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.nav.core.NavKey
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import java.util.UUID
 
 @Serializable
 data object AiProvidersPageRoute : NavKey
@@ -56,6 +60,8 @@ data object AiProvidersPageRoute : NavKey
 data class AiProviderDetailRoute(
     val id: String? = null,
     val protocol: String = "openai",
+    // Give each create action a stable identity, including repeated opens of the same protocol.
+    val creationId: String = if (id == null) UUID.randomUUID().toString() else "",
 ) : NavKey
 
 @Composable
@@ -94,19 +100,23 @@ fun AiProvidersPage() {
     }
 
     fun confirmDelete(provider: AiConfig) = scope.launch {
+        val name = provider.name.ifBlank { UiStrings.ai_provider_unnamed }
         if (!mainVm.dialogRequests.confirm(
-                title = "移除服务商",
-                text = "确定移除「${provider.name.ifBlank { "未命名" }}」？它的模型列表会一并删除。",
-                confirmText = "移除",
+                title = UiStrings.ai_provider_remove,
+                text = UiStrings.ai_provider_remove_confirmation(name),
+                confirmText = UiStrings.ai_provider_remove_action,
                 error = true,
             )
         ) return@launch
-        AiProviders.remove(provider.id)
-        toast("已移除 ${provider.name.ifBlank { "未命名" }}")
+        if (AiProviders.remove(provider)) {
+            toast(UiStrings.ai_provider_remove_success(name))
+        } else {
+            toast(UiStrings.ai_provider_save_error)
+        }
     }
 
     GkPageScaffold(
-        title = "AI 服务商",
+        title = stringResource(R.string.ai_provider_title),
         navigationIcon = {
             GkIconButton(
                 imageVector = GkIcons.ArrowBack,
@@ -120,21 +130,21 @@ fun AiProvidersPage() {
         ) {
             if (providers.isNotEmpty()) {
                 item(key = "list") {
-                    AiSection(title = "已配置 ${providers.size} 个") {
+                    AiSection(title = stringResource(R.string.ai_provider_configured_count, providers.size)) {
                         TextField(
                             value = query,
                             onValueChange = { query = it },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
-                            label = "搜索名称 / 地址 / 模型",
+                            label = stringResource(R.string.ai_provider_search),
                             useLabelAsPlaceholder = true,
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                         )
                         if (filtered.isEmpty()) {
                             AiHint(
-                                text = "没有匹配的服务商",
+                                text = stringResource(R.string.ai_provider_no_matches),
                                 modifier = Modifier.padding(vertical = 16.dp),
                             )
                         } else {
@@ -142,7 +152,10 @@ fun AiProvidersPage() {
                                 filtered.forEach { provider ->
                                     AiRowDivider(hasLeading = false)
                                     val isActive = provider.id == activeId
-                                    val activate = throttle { AiProviders.setActive(provider.id) }
+                                    val name = provider.name.ifBlank { stringResource(R.string.ai_provider_unnamed) }
+                                    val activate = throttle {
+                                        if (!AiProviders.setActive(provider)) toast(UiStrings.ai_provider_save_error)
+                                    }
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -154,7 +167,7 @@ fun AiProvidersPage() {
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .clickable(
-                                                        onClickLabel = "查看服务商详情",
+                                                        onClickLabel = stringResource(R.string.ai_provider_details),
                                                         onClick = throttle {
                                                             mainVm.navigatePage(
                                                                 AiProviderDetailRoute(id = provider.id),
@@ -163,14 +176,14 @@ fun AiProvidersPage() {
                                                     ),
                                             ) {
                                                 Text(
-                                                    text = provider.name.ifBlank { "未命名" },
+                                                    text = name,
                                                     style = MiuixTheme.textStyles.headline1,
                                                     color = MiuixTheme.colorScheme.onSurface,
                                                     maxLines = 2,
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
                                                 Text(
-                                                    text = provider.apiUrl.ifBlank { "未填写地址" },
+                                                    text = provider.apiUrl.ifBlank { stringResource(R.string.ai_provider_no_url) },
                                                     style = MiuixTheme.textStyles.body2,
                                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                                     maxLines = 1,
@@ -181,7 +194,7 @@ fun AiProvidersPage() {
                                             AiProviderSelection(
                                                 selected = isActive,
                                                 enabled = provider.enabled,
-                                                label = "设为当前服务商：${provider.name.ifBlank { "未命名" }}",
+                                                label = stringResource(R.string.ai_provider_set_current, name),
                                                 onClick = activate,
                                             )
                                             var menuExpanded by remember { mutableStateOf(false) }
@@ -192,22 +205,22 @@ fun AiProvidersPage() {
                                                     GkSizedIconButton(
                                                         size = 48.dp,
                                                         iconSize = 24.dp,
-                                                        onClickLabel = "更多操作",
+                                                        onClickLabel = stringResource(R.string.more_actions),
                                                         onClick = { menuExpanded = true },
                                                         imageVector = GkIcons.MoreVert,
-                                                        contentDescription = "更多操作",
+                                                        contentDescription = stringResource(R.string.more_actions),
                                                     )
                                                 },
                                             ) {
                                                 li.gkd.app.ui.component.PerfDropdownMenuItem(
-                                                    text = "编辑配置",
+                                                    text = stringResource(R.string.config_edit),
                                                     onClick = throttle {
                                                         menuExpanded = false
                                                         mainVm.navigatePage(AiProviderDetailRoute(id = provider.id))
                                                     },
                                                 )
                                                 li.gkd.app.ui.component.PerfDropdownMenuItem(
-                                                    text = "移除服务商",
+                                                    text = stringResource(R.string.ai_provider_remove),
                                                     titleColor = MiuixTheme.colorScheme.error,
                                                     onClick = throttle {
                                                         menuExpanded = false
@@ -222,15 +235,15 @@ fun AiProvidersPage() {
                                             modifier = Modifier.padding(top = 8.dp),
                                         ) {
                                             if (isActive) {
-                                                AiTagChip(text = "当前", emphasized = true)
+                                                AiTagChip(text = stringResource(R.string.ai_model_current), emphasized = true)
                                             }
                                             AiTagChip(text = provider.protocolLabel)
-                                            AiTagChip(text = "模型 ${provider.models.size}")
+                                            AiTagChip(text = stringResource(R.string.ai_provider_model_count, provider.models.size))
                                             if (provider.model.isNotBlank()) {
                                                 AiTagChip(text = provider.model)
                                             }
                                             if (!provider.enabled) {
-                                                AiTagChip(text = "已停用")
+                                                AiTagChip(text = stringResource(R.string.ai_provider_disabled))
                                             }
                                         }
                                     }
@@ -242,9 +255,9 @@ fun AiProvidersPage() {
             }
 
             item(key = "add") {
-                AiSection(title = "添加服务商") {
+                AiSection(title = stringResource(R.string.ai_provider_add)) {
                     if (providers.isEmpty()) {
-                        AiHint(text = "还没有服务商，选择下方协议添加第一个配置")
+                        AiHint(text = stringResource(R.string.ai_provider_none))
                         AiRowDivider(hasLeading = false)
                     }
                     AiProtocolOption.objects.forEachIndexed { index, option ->
@@ -265,10 +278,10 @@ fun AiProvidersPage() {
             }
 
             item(key = "help") {
-                AiSection(title = "关于") {
+                AiSection(title = stringResource(R.string.about_title)) {
                     BasicComponent(
-                        title = "使用说明",
-                        summary = "快照与规则生成说明",
+                        title = stringResource(R.string.ai_help_title),
+                        summary = stringResource(R.string.ai_help_summary),
                         startAction = { AiRowIcon(imageVector = GkIcons.HelpOutline) },
                         onClick = throttle { mainVm.navigatePage(AiHelpPageRoute) },
                     )

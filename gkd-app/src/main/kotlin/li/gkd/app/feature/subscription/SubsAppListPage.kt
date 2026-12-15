@@ -51,6 +51,7 @@ import li.gkd.app.ui.icon.GkSearchCloseIconButton
 import li.gkd.app.ui.share.ListPlaceholder
 import li.gkd.app.ui.share.filterSubsApps
 import li.gkd.app.ui.share.launchUi
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.ui.style.GkUi
 import li.gkd.app.util.AppSortOption
 import li.gkd.app.util.TimeUtils.throttle
@@ -263,7 +264,7 @@ fun SubsAppListPage(route: SubsAppListRoute) {
                 } else if (apps.isEmpty()) {
                     GkEmptyState(
                         text = if (loadError != null) {
-                            loadError.message ?: UiStrings.subscription_load_failed
+                            safeUiErrorMessage(loadError, UiStrings.subscription_load_failed)
                         } else if (searchStr.isNotEmpty()) {
                             if (hasFilteredApps) UiStrings.search_no_results_filter_hint else UiStrings.search_no_results
                         } else {

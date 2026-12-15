@@ -1,8 +1,7 @@
 package li.gkd.app.permission
 
 /**
- * 恢复自本地构建 APK（仓库 main 没有这个文件）。
- * 常量值逐条取自 debug 包字段初始化，非推测；源码里的书写顺序无法从字节码还原，此处按字母序。
+ * 用于特权服务权限检查的 Android 权限名。
  */
 object AndroidPermissions {
     const val ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
@@ -13,7 +12,11 @@ object AndroidPermissions {
     const val INJECT_EVENTS = "android.permission.INJECT_EVENTS"
     const val MANAGE_APP_OPS_MODES = "android.permission.MANAGE_APP_OPS_MODES"
     const val POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS"
+    const val READ_EXTERNAL_STORAGE = "android.permission.READ_EXTERNAL_STORAGE"
     const val UPDATE_APP_OPS_STATS = "android.permission.UPDATE_APP_OPS_STATS"
     const val WRITE_EXTERNAL_STORAGE = "android.permission.WRITE_EXTERNAL_STORAGE"
     const val WRITE_SECURE_SETTINGS = "android.permission.WRITE_SECURE_SETTINGS"
+
+    // On Android 8–9 a WRITE-only grant does not give the app a writable storage mount.
+    internal val legacyStorage = listOf(READ_EXTERNAL_STORAGE, WRITE_EXTERNAL_STORAGE)
 }

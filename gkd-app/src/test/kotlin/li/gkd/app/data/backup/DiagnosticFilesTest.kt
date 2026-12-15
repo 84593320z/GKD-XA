@@ -37,6 +37,82 @@ class DiagnosticFilesTest {
         assertTrue(result.contains("X-Custom"))
     }
 
+    @Test fun redactsCredentialQueryParametersWithoutChangingHarmlessUrlParts() {
+        val accessTokenKey = listOf("ACCESS", "_", "TOKEN").joinToString("")
+        val privateTokenKey = listOf("private", "_", "token").joinToString("")
+        val githubTokenKey = listOf("github", "Token").joinToString("")
+        val url = listOf(
+            "https://example.test/feed?channel=stable",
+            "$accessTokenKey=" + listOf("abc", "123").joinToString(""),
+            "$privateTokenKey=" + listOf("def", "456").joinToString(""),
+            "$githubTokenKey=" + listOf("ghi", "789").joinToString(""),
+            "branch=main",
+        ).joinToString("&")
+        val result = DiagnosticFiles.redact(url)
+        listOf("abc123", "def456", "ghi789").forEach {
+            assertFalse(result.contains(it))
+        }
+        assertTrue(result.contains("https://example.test/feed?channel=stable&ACCESS_TOKEN=********&private_token=********&githubToken=********&branch=main"))
+
+        val updateUrl = DiagnosticFiles.redact(
+            """{"updateUrl":"https://example.test/feed?branch=main&private_token=upd123"}"""
+        )
+        assertFalse(updateUrl.contains("upd123"))
+        assertTrue(updateUrl.contains("updateUrl"))
+        assertEquals("""{"updateUrl":"https://example.test/feed"}""", updateUrl)
+    }
+
+    @Test fun redactsUrlUserInfoButLeavesCredentialFreeUrlsUntouched() {
+        val safeUrl = "https://example.test/path?mode=full"
+        val result = DiagnosticFiles.redact(
+            "https://u1:p2@example.test/path?mode=full $safeUrl"
+        )
+        assertFalse(result.contains("u1"))
+        assertFalse(result.contains("p2"))
+        assertTrue(result.contains("https://********@example.test/path?mode=full"))
+        assertTrue(result.contains(safeUrl))
+    }
+
+    @Test fun redactsCaseInsensitiveAndCamelCaseCredentialKeys() {
+        val result = DiagnosticFiles.redact(
+            """{"ACCESS_TOKEN":"a1","private_token":"b2","githubToken":"c3","status":"ready"}"""
+        )
+        listOf("a1", "b2", "c3").forEach {
+            assertFalse(result.contains(it))
+        }
+        assertTrue(result.contains("ready"))
+    }
+
+    @Test fun omittedSnapshotDiagnosticPageDoesNotSelectSnapshotImagesForCopy() {
+        val temp = Files.createTempDirectory("diagnostic-omitted-snapshot-page").toFile()
+        try {
+            val snapshotId = 77L
+            val snapshot = li.gkd.db.Snapshot(
+                id = snapshotId, appId = "test.app", activityId = null,
+                screenHeight = 1, screenWidth = 1, isLandscape = false,
+            )
+            val source = temp.resolve("source").apply { mkdir() }
+            source.resolve("$snapshotId/screen.png").apply {
+                parentFile.mkdirs()
+                writeBytes(byteArrayOf(1, 2, 3))
+            }
+            val page = temp.resolve("snapshot-0.json")
+            val selectedIds = mutableListOf<Long>()
+            writeDiagnosticPage(
+                target = page,
+                budget = DiagnosticBudget(maxTextBytes = 1, maxTotalBytes = 1),
+                json = kotlinx.serialization.json.Json,
+                rows = listOf(snapshot),
+            ) { rows -> selectedIds.addAll(diagnosticSnapshotDirectoryIds(rows)) }
+
+            val copied = temp.resolve("copied")
+            DiagnosticFiles.copySnapshots(source, copied, selectedIds, DiagnosticBudget())
+            assertTrue(selectedIds.isEmpty())
+            assertFalse(page.exists())
+            assertFalse(copied.exists())
+        } finally { temp.deleteRecursively() }
+    }
+
     @Test fun wholeNestedEventJsonAndSqlOmissionMarkerRemainRedactable() {
         val secret = "SYNTHETIC_PREVIEW_SECRET"
         val inner = kotlinx.serialization.json.buildJsonObject {
@@ -96,7 +172,7 @@ class DiagnosticFilesTest {
         } finally { temp.deleteRecursively() }
     }
 
-    @Test fun snapshotSelectionUsesIdAfterMigrationAndRejectsUnknownFutureAndTemporaryNames() {
+    @Test fun snapshotCopyUsesSelectedDatabaseIdsNotDirectoryIdsAsTime() {
         val temp = Files.createTempDirectory("diagnostic-snapshot-range").toFile()
         try {
             val internal = temp.resolve("internal").apply { mkdir() }
@@ -109,13 +185,10 @@ class DiagnosticFilesTest {
                 external.resolve("snapshot/$name/screen.png").apply { parentFile.mkdirs(); writeBytes(byteArrayOf(1)) }
             }
             val root = PrivateStorageMigration.migrate(internal, external)
-            root.resolve("snapshot/$old").setLastModified(now)
+
             val target = temp.resolve("selected")
-            DiagnosticFiles.copySnapshots(root.resolve("snapshot"), target, now - 86_400_000L, now, DiagnosticBudget())
-            assertEquals(listOf(recent.toString()), target.listFiles().orEmpty().map { it.name })
-            val none = temp.resolve("none")
-            DiagnosticFiles.copySnapshots(root.resolve("snapshot"), none, null, now, DiagnosticBudget())
-            assertFalse(none.exists())
+            DiagnosticFiles.copySnapshots(root.resolve("snapshot"), target, listOf(old, now + 1, 123L), DiagnosticBudget())
+            assertEquals(listOf(old.toString(), (now + 1).toString()).sorted(), target.listFiles().orEmpty().map { it.name }.sorted())
         } finally { temp.deleteRecursively() }
     }
 
@@ -170,6 +243,39 @@ class DiagnosticFilesTest {
             assertFalse(temp.resolve("two.txt").exists())
             assertFalse(temp.resolve("large.txt").exists())
             assertEquals(2, budget.omittedFiles)
+        } finally { temp.deleteRecursively() }
+    }
+
+    @Test fun plainTextRedactionCoversPrefixedTokenKeysAndUrlUserInfo() {
+        val text = listOf(
+            "GET https://git.example/raw/subs.json?access_token=at-secret",
+            "private_token: pt-secret",
+            "githubToken=gh-secret",
+            "clone https://bob:pw-secret@rules.example/subs.json done",
+            "at li.gkd.app.TokenManager.refresh(TokenManager.kt:42)",
+        ).joinToString("\n")
+        val result = DiagnosticFiles.redact(text)
+        listOf("at-secret", "pt-secret", "gh-secret", "pw-secret", "bob").forEach { assertFalse(it, result.contains(it)) }
+        assertTrue(result.contains("https://********@rules.example/subs.json done"))
+        assertTrue(result.contains("TokenManager.kt:42"))
+    }
+
+    @Test fun diagnosticDatabaseKeepsSubscriptionHostAndPathButDropsQueryAndUserInfo() {
+        val database = BackupDatabaseData(
+            subsItems = listOf(
+                BackupSubsItem(
+                    id = 1, ctime = 0, mtime = 0, order = 1,
+                    updateUrl = "https://alice:pw-secret@git.example/raw/subs.json?private_token=pt-secret&ref=main#frag",
+                ),
+            ),
+        )
+        val temp = Files.createTempDirectory("diagnostic-db-url").toFile()
+        try {
+            val target = temp.resolve("db.json")
+            DiagnosticBudget().writeJson(target, kotlinx.serialization.json.Json, database)
+            val output = target.readText()
+            listOf("alice", "pw-secret", "pt-secret", "ref=main", "frag").forEach { assertFalse(it, output.contains(it)) }
+            assertTrue(output.contains("\"updateUrl\":\"https://git.example/raw/subs.json\""))
         } finally { temp.deleteRecursively() }
     }
 }

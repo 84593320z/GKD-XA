@@ -1,7 +1,6 @@
 package li.gkd.app
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.ActivityManager
 import android.app.AppOpsManager
 import android.app.Application
@@ -19,6 +18,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.os.PowerManager
@@ -50,6 +50,7 @@ import li.gkd.app.data.appinfo.AppInfoRepository
 import li.gkd.app.data.selfAppInfo
 import li.gkd.app.notif.NotificationChannels
 import li.gkd.app.platform.lifecycle.MainActivityVisibility
+import li.gkd.app.platform.lifecycle.RecoveryPromptGate
 import li.gkd.app.platform.lifecycle.RuntimeStateSynchronizer
 import li.gkd.app.platform.overlay.KeepAliveOverlayCoordinator
 import li.gkd.app.priv.PrivilegeOwnerLifecycle
@@ -68,6 +69,8 @@ import li.gkd.app.util.FolderUtils
 import li.gkd.app.util.deviceInfoDesc
 import li.gkd.app.util.ToastUtils.initToast
 import li.gkd.app.util.launchLogged
+import li.gkd.app.ui.share.safeUiErrorLogSummary
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.util.ToastUtils.toast
 import li.gkd.db.Db
 import li.gkd.db.initialize
@@ -79,6 +82,7 @@ val appScope by lazy { MainScope() }
 /** Services and UI may await this without touching settings or migrated paths first. */
 val appRuntimeReady = CompletableDeferred<Unit>()
 private val startupFailure = MutableStateFlow<Throwable?>(null)
+val recoveryPromptVisible = MutableStateFlow(false)
 val appStartupFailure: StateFlow<Throwable?> = startupFailure
 fun retryAppStartup() = app.beginStartup()
 
@@ -126,6 +130,22 @@ fun contentObserver(listener: () -> Unit) = object : ContentObserver(null) {
     override fun onChange(selfChange: Boolean) = listener()
 }
 
+internal fun delegateUncaughtException(
+    previousHandler: Thread.UncaughtExceptionHandler?,
+    thread: Thread,
+    error: Throwable,
+    fallback: () -> Unit,
+) {
+    try {
+        previousHandler?.uncaughtException(thread, error)
+    } finally {
+        fallback()
+    }
+}
+
+internal fun shouldApplyHiddenApiExemptions(fingerprint: String): Boolean =
+    fingerprint != "robolectric"
+
 class App : Application() {
     companion object {
         const val START_WAIT_TIME = 3000L
@@ -137,9 +157,10 @@ class App : Application() {
 
     override fun attachBaseContext(base: Context?) {
         super.attachBaseContext(base)
+        UiStringResources.attach(this)
         installCrashHandler()
         CrashRecovery.initialize()
-        if (AndroidTarget.P) {
+        if (AndroidTarget.P && shouldApplyHiddenApiExemptions(Build.FINGERPRINT)) {
             HiddenApiBypass.addHiddenApiExemptions("L")
         }
     }
@@ -263,6 +284,7 @@ class App : Application() {
                     Db.initialize(this@App, FolderUtils.dbFolder.resolve("gkd.db").absolutePath)
                     startupDatabaseInitialized = true
                 }
+                AppStore.recoverInterruptedRestore()
                 SubscriptionPersistence.recoverInterruptedMutation()
                 SnapshotRepository.recoverInterruptedMutations()
             } catch (error: CancellationException) {
@@ -284,6 +306,7 @@ class App : Application() {
     }
 
     private fun installCrashHandler() {
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             crashHandler.handle(
                 writeCrash = {
@@ -315,41 +338,50 @@ class App : Application() {
                         }.onFailure { Log.e("GkdCrash", "Unable to request app restart", it) }
                     }
                 },
-                terminate = { killProcess(myPid()) },
+                terminate = {
+                    delegateUncaughtException(previousHandler, thread, error) {
+                        killProcess(myPid())
+                    }
+                },
             )
         }
     }
 
     private fun registerRecoveryPrompt() {
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            private var prompted = false
+            private val promptGate = RecoveryPromptGate()
             override fun onActivityResumed(activity: Activity) {
-                if (activity !is MainActivity || prompted || !CrashRecovery.isRecoveryBlocked) return
-                prompted = true
-                AlertDialog.Builder(activity)
-                    .setTitle("自动恢复已暂停")
-                    .setMessage("应用短时间内连续崩溃，已暂停自动重启和特权重连。可以先检查配置或导出日志，再手动恢复。")
-                    .setNegativeButton("保持暂停", null)
-                    .setPositiveButton("恢复自动运行") { _, _ ->
-                        appScope.launch(Dispatchers.IO) {
-                            try {
-                                appRuntimeReady.await()
-                                CrashRecovery.resumeAutomaticRecovery()
-                            } catch (error: Exception) {
-                                CrashRecovery.saveEmergencyEvidence(Thread.currentThread(), error)
-                                toast("恢复失败：" + (error.message ?: "未知错误"))
-                            }
-                        }
-                    }
-                    .show()
+                if (activity !is MainActivity || !promptGate.onActivityResumed(CrashRecovery.isRecoveryBlocked)) return
+
+                recoveryPromptVisible.value = true
             }
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
             override fun onActivityStarted(activity: Activity) = Unit
             override fun onActivityPaused(activity: Activity) = Unit
-            override fun onActivityStopped(activity: Activity) { if (activity is MainActivity) prompted = false }
+            override fun onActivityStopped(activity: Activity) {
+                if (activity is MainActivity && promptGate.onActivityStopped(activity.isChangingConfigurations)) {
+                    recoveryPromptVisible.value = false
+                }
+            }
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) = Unit
         })
+    }
+
+    fun resumeAutomaticRecovery() {
+        recoveryPromptVisible.value = false
+        appScope.launch(Dispatchers.IO) {
+            try {
+                appRuntimeReady.await()
+                CrashRecovery.resumeAutomaticRecovery()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                CrashRecovery.saveEmergencyEvidence(Thread.currentThread(), error)
+                Log.e("CrashRecovery", "Unable to resume automatic recovery: ${safeUiErrorLogSummary(error)}")
+                toast(safeUiErrorMessage(error))
+            }
+        }
     }
 
     private fun initializeRuntimeComponents() {

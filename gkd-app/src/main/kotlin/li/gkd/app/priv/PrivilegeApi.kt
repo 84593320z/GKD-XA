@@ -1,17 +1,22 @@
 package li.gkd.app.priv
 
+import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import li.gkd.app.text.UiStrings
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.app
 import li.gkd.app.appScope
 import li.gkd.app.permission.PermissionStates
+import li.gkd.app.platform.lifecycle.MainActivityVisibility
 import li.gkd.app.platform.lifecycle.RuntimeStateSynchronizer
+import li.gkd.app.platform.lifecycle.runIsolatedStep
 import li.gkd.app.priv.shizuku.GkdShizukuExternalStartProvider
 import li.gkd.app.service.ExposeService
 import li.gkd.app.service.StatusService
@@ -21,6 +26,7 @@ import li.gkd.app.service.updateTopTaskAppId
 import li.gkd.app.store.AppStore.storeFlow
 import li.gkd.app.util.LogUtils
 import li.gkd.app.util.launchLogged
+import li.gkd.app.util.runMainPost
 import li.gkd.app.util.ToastUtils.toast
 import priv.kit.core.Privilege
 import priv.kit.core.PrivilegeServerInfo
@@ -35,7 +41,9 @@ val currentUserId by lazy { android.os.Process.myUserHandle().hashCode() }
 val privilegeContextFlow: StateFlow<PrivilegeContext?>
     field = MutableStateFlow(null)
 
-private val privilegeContextMutex = Mutex()
+private val contextRecovery = PrivilegeContextRecovery<PrivilegeServerInfo>(SystemClock::elapsedRealtime)
+internal val failedPrivilegeServer: StateFlow<PrivilegeServerInfo?> get() = contextRecovery.failedServer
+private fun canRecoverContext() = !CrashRecovery.isRecoveryBlocked && PrivilegeUi.desiredEnabled.value
 
 private val userServiceSpec = PrivilegeUserServiceSpec(
     serviceClassName = UserService::class.java.name,
@@ -47,7 +55,9 @@ private val userServiceSpec = PrivilegeUserServiceSpec(
 
 private suspend fun clearPrivilegeContext(context: PrivilegeContext) {
     if (!privilegeContextFlow.compareAndSet(context, null)) return
-    uiAutomationFlow.value?.shutdown(true)
+    runIsolatedStep({ uiAutomationFlow.value?.shutdown(true) }) {
+        LogUtils.d("shutdown previous automation failed", it.javaClass.simpleName)
+    }
     try {
         context.destroy()
     } catch (e: CancellationException) {
@@ -57,40 +67,79 @@ private suspend fun clearPrivilegeContext(context: PrivilegeContext) {
     }
 }
 
-private suspend fun updatePrivilegeContext(serverInfo: PrivilegeServerInfo?) =
+internal suspend fun updatePrivilegeContext(serverInfo: PrivilegeServerInfo?, recovering: Boolean = false) =
     withContext(Dispatchers.IO) {
-        privilegeContextMutex.withLock { applyPrivilegeContext(serverInfo) }
+        contextRecovery.dispatchUpdate(
+            server = serverInfo,
+            recovering = recovering,
+            isCurrent = { Privilege.serverState.value == serverInfo },
+            canRecover = ::canRecoverContext,
+            hasContext = { privilegeContextFlow.value?.serverInfo == serverInfo },
+        ) {
+            try {
+                applyPrivilegeContext(serverInfo, recovering)
+            } catch (error: Throwable) {
+                // A timeout in bind/create must not cancel the process-wide serverState collector.
+                currentCoroutineContext().ensureActive()
+                if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                if (Privilege.serverState.value != serverInfo || (recovering && !canRecoverContext())) return@dispatchUpdate
+                LogUtils.d("update PrivilegeContext failed", error.javaClass.simpleName)
+                toast(UiStrings.privilege_service_state_update_failed(safeUiErrorMessage(error)))
+                runIsolatedStep({ PermissionStates.refreshAll() }) {
+                    LogUtils.d("refresh privilege state failed", it.javaClass.simpleName)
+                }
+            }
+        }
     }
 
-private suspend fun applyPrivilegeContext(serverInfo: PrivilegeServerInfo?) {
+private suspend fun applyPrivilegeContext(serverInfo: PrivilegeServerInfo?, recovering: Boolean) {
     // 自动恢复与 serverState 收集器可能同时进入：以 Privilege 的当前状态为准，
     // 丢弃过期的 null / 旧 serverInfo，避免把刚连上的 context 又清掉。
     if (Privilege.serverState.value != serverInfo) return
+    if (serverInfo == null) contextRecovery.reset()
     val oldContext = privilegeContextFlow.value
     if (oldContext?.serverInfo == serverInfo) return
 
     if (serverInfo != null) {
         if (oldContext != null) {
             clearPrivilegeContext(oldContext)
+            runIsolatedStep({ PermissionStates.privilegeGranted.refresh() }) {
+                LogUtils.d("refresh previous privilege state failed", it.javaClass.simpleName)
+            }
         }
 
-        if (!app.justStarted) {
-            toast(UiStrings.privilege_service_connecting)
-        }
-        val userServiceConnection = Privilege.bindUserService(userServiceSpec)
-        val privilegeContext = PrivilegeContext.create(serverInfo, userServiceConnection)
+        var firstAttempt = true
+        val privilegeContext = contextRecovery.create(
+            server = serverInfo,
+            isCurrent = { Privilege.serverState.value == serverInfo && (!recovering || canRecoverContext()) },
+            canRetry = ::canRecoverContext,
+            bind = {
+                if (firstAttempt && !app.justStarted) toast(UiStrings.privilege_service_connecting)
+                firstAttempt = false
+                PrivilegeContext.create(serverInfo, Privilege.bindUserService(userServiceSpec))
+            },
+            discard = { it.destroy() },
+        ) ?: return
         privilegeContextFlow.value = privilegeContext
-        privilegeContext.topCpn()?.let { cpn ->
-            updateTopTaskAppId(cpn.packageName)
+        contextRecovery.reset()
+        // Determine the foreground app before scheduling the global sync. An optional task lookup
+        // must not suppress permission feedback or force another bind of a ready context.
+        runIsolatedStep({
+            privilegeContext.topCpn()?.let { cpn ->
+                updateTopTaskAppId(cpn.packageName)
+            }
+            if (
+                storeFlow.value.useAutomation &&
+                !currentAppBlocked &&
+                !currentAppUseA11y
+            ) {
+                AutomationService.tryConnect(true)
+            }
+        }) { LogUtils.d("initialize foreground app failed", it.javaClass.simpleName) }
+        runIsolatedStep({ PermissionStates.refreshAll() }) {
+            LogUtils.d("refresh privilege state failed", it.javaClass.simpleName)
         }
-        if (
-            storeFlow.value.useAutomation &&
-            !currentAppBlocked &&
-            !currentAppUseA11y
-        ) {
-            AutomationService.tryConnect(true)
-        }
-        PermissionStates.refreshAll()
+        privilegeContext.reportGrantFeedback(connected = true)
         // 特权通道就绪 == 「拿到 root」的时刻，这里补一次全局同步：RuntimeStateSynchronizer 先
         // grantSelf()（用特权进程给自己 pm grant WRITE_SECURE_SETTINGS）、再 refreshAll()，
         // 然后 armA11yService() 按工作模式把无障碍写进 secure settings 并校验重试
@@ -106,12 +155,24 @@ private suspend fun applyPrivilegeContext(serverInfo: PrivilegeServerInfo?) {
                 ExposeService.exposeIntent(expose = -1),
             )
         }
-        val delayMillis = if (app.justStarted) 1200L else 0L
-        toast(UiStrings.privilege_service_connect_success, delayMillis = delayMillis)
     } else if (oldContext != null) {
         clearPrivilegeContext(oldContext)
         PermissionStates.refreshAll()
         toast(UiStrings.privilege_service_disconnected)
+    }
+}
+
+internal fun PrivilegeContext.reportGrantFeedback(connected: Boolean = false) {
+    // Recheck the owner and latest result when the cold-start delay expires. A sync may
+    // have completed in the meantime, or the connection may have been replaced.
+    runMainPost(if (connected && app.justStarted) 1200L else 0L) {
+        if (privilegeContextFlow.value !== this || Privilege.serverState.value != serverInfo) return@runMainPost
+        val failures = selfGrantFailures
+        when (grantFeedback.next(connected, failures, MainActivityVisibility.isVisible)) {
+            PrivilegeGrantNotice.Connected -> toast(UiStrings.privilege_service_connect_success)
+            PrivilegeGrantNotice.Partial -> toast(grantFailuresMessage(failures))
+            null -> Unit
+        }
     }
 }
 
@@ -123,14 +184,7 @@ fun initPrivilege() {
             wasConnected = serverInfo != null
             LogUtils.d("Privilege.serverState", serverInfo)
             if (serverInfo != null) clearPrivilegeRecoveryCooldown()
-            try {
-                updatePrivilegeContext(serverInfo)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                LogUtils.d("update PrivilegeContext failed", e)
-                toast(UiStrings.privilege_service_state_update_failed(e.message))
-            }
+            updatePrivilegeContext(serverInfo)
             if (disconnected) requestPrivilegeRecovery()
         }
     }

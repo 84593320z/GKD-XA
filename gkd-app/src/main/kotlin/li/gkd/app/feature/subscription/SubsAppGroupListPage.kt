@@ -125,7 +125,7 @@ fun SubsAppGroupListPage(route: SubsAppGroupListRoute) {
                 scope.launchUi {
                     vm.runBatchAction {
                         val action = when (enabled) {
-                            false -> UiStrings.action_close
+                            false -> UiStrings.action_disable
                             true -> UiStrings.action_enable
                             null -> UiStrings.rule_clear_custom_settings
                         }

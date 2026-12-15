@@ -9,19 +9,20 @@
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <uses-permission
-        android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"
-        android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="com.android.permission.GET_INSTALLED_APPS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
     <uses-permission android:name="android.permission.GET_APP_OPS_STATS" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <!-- 恢复自 5d3b322 构建：开机自启兜底（BOOT_COMPLETED + persisted JobService） -->
+    <!-- 开机自启兜底（BOOT_COMPLETED + persisted JobService） -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- miuix-blur declares minSdk 33; blur is gated at runtime via isRuntimeShaderSupported() -->
@@ -57,7 +58,7 @@
 
         <activity
             android:name=".MainActivity"
-            android:enableOnBackInvokedCallback="false"
+
             android:exported="true"
             android:launchMode="singleTask"
             android:theme="@style/SplashScreenTheme"
@@ -315,7 +316,7 @@
             </intent-filter>
         </service>
 
-        <!-- 恢复自 5d3b322 构建：常驻通知自启兜底 -->
+        <!-- 常驻通知自启兜底 -->
         <service
             android:name="li.gkd.app.service.StatusServiceJobService"
             android:exported="false"

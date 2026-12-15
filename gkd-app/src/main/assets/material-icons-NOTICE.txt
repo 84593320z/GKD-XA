@@ -1,0 +1,10 @@
+AndroidX Compose Material Icons 1.7.8
+The Android Open Source Project
+
+GKD-XA adapted ten AndroidX Compose Material Icons as local ImageVectors.
+Outlined.Notifications is from androidx.compose.material:material-icons-core-android:1.7.8.
+The other nine are from androidx.compose.material:material-icons-extended-android:1.7.8.
+
+Licensed under the Apache License, Version 2.0. The full text is included
+in Apache-2.0-LICENSE in the same assets directory.
+https://www.apache.org/licenses/LICENSE-2.0

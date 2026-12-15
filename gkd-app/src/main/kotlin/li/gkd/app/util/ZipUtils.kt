@@ -25,8 +25,8 @@ object ZipUtils {
         zos: ZipOutputStream,
         comment: String?,
     ): Boolean {
-        val rootPath =
-            rawRootPath + (if (rawRootPath.isBlank()) "" else File.separator) + srcFile.getName()
+        // ZIP paths use forward slashes on every host, including Windows JVM tests.
+        val rootPath = if (rawRootPath.isEmpty()) srcFile.name else "$rawRootPath/${srcFile.name}"
         if (srcFile.isDirectory()) {
             val fileList = srcFile.listFiles()
             if (fileList == null || fileList.size <= 0) {

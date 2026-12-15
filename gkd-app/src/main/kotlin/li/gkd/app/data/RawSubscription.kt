@@ -2,6 +2,7 @@ package li.gkd.app.data
 
 import android.graphics.Rect
 import java.util.Objects
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -9,9 +10,10 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
-import kotlinx.serialization.json.int
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -289,11 +291,12 @@ data class RawSubscription(
                 if (x != null && y != null && x.isFinite() && y.isFinite()) {
                     return x to y
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // 可能存在 1/0 导致错误
-                e.printStackTrace()
                 LogUtils.d("Position.calc", e)
-                toast(e.message ?: e.stackTraceToString())
+                toast(UiStrings.exception_unknown)
             }
             return null
         }
@@ -511,6 +514,8 @@ data class RawSubscription(
         override val versionCode: IntegerMatcher?,
         override val versionName: StringMatcher?,
         val ignoreGlobalGroupMatch: Boolean?,
+        // AI imports must remain disabled across reloads and category changes until explicitly enabled.
+        val requiresManualEnable: Boolean? = null,
     ) : RawGroupProps, RawAppRuleProps {
         override val cacheMap by lazy { HashMap<String, Selector?>() }
         override val errorDesc by lazy { getErrorDesc() }
@@ -685,14 +690,28 @@ data class RawSubscription(
             )
             else -> error("swipeArg must be an object")
         }
-        private fun getStringIArray(jsonObject: JsonObject?, name: String): List<String>? {
-            return when (val element = jsonObject?.get(name)) {
+        // 报错只写字段名与实际类型，不把元素本身插进消息
+        private fun JsonElement.jsonTypeName(): String = when (this) {
+            JsonNull -> "null"
+            is JsonObject -> "object"
+            is JsonArray -> "array"
+            is JsonPrimitive -> when {
+                isString -> "string"
+                booleanOrNull != null -> "boolean"
+                else -> "number"
+            }
+        }
+
+        private fun getStringIArray(jsonObject: JsonObject?, key: String, name: String = key): List<String>? {
+            return when (val element = jsonObject?.get(key)) {
                 JsonNull, null -> null
-                is JsonObject -> error("Element ${this::class} can not be object")
-                is JsonArray -> element.map {
-                    when (it) {
-                        is JsonObject, is JsonArray, JsonNull -> error("Element ${this::class} is not a int")
-                        is JsonPrimitive -> it.content
+                is JsonObject -> error("$name must be a string or an array of strings, but got object")
+                is JsonArray -> element.mapIndexed { index, item ->
+                    when (item) {
+                        is JsonObject, is JsonArray, JsonNull -> error(
+                            "$name[$index] must be a string, but got ${item.jsonTypeName()}"
+                        )
+                        is JsonPrimitive -> item.content
                     }
                 }
 
@@ -705,13 +724,13 @@ data class RawSubscription(
             return when (val element = jsonObject?.get(key)) {
                 JsonNull, null -> null
                 is JsonObject -> IntegerMatcher(
-                    minimum = getInt(element, "minimum"),
-                    maximum = getInt(element, "maximum"),
-                    include = getIntIArray(element, "include"),
-                    exclude = getIntIArray(element, "exclude"),
+                    minimum = getInt(element, "minimum", "$key.minimum"),
+                    maximum = getInt(element, "maximum", "$key.maximum"),
+                    include = getIntIArray(element, "include", "$key.include"),
+                    exclude = getIntIArray(element, "exclude", "$key.exclude"),
                 )
 
-                else -> error("Element $element is not a IntMatcher")
+                else -> error("$key must be an object, but got ${element.jsonTypeName()}")
             }
         }
 
@@ -721,26 +740,26 @@ data class RawSubscription(
                 JsonNull, null -> null
                 is JsonObject -> StringMatcher(
                     pattern = getString(element, "pattern"),
-                    include = getStringIArray(element, "include"),
-                    exclude = getStringIArray(element, "exclude"),
+                    include = getStringIArray(element, "include", "$key.include"),
+                    exclude = getStringIArray(element, "exclude", "$key.exclude"),
                 )
 
-                else -> error("Element $element is not a StringMatcher")
+                else -> error("$key must be an object, but got ${element.jsonTypeName()}")
             }
         }
 
-        private fun getIntIArray(jsonObject: JsonObject?, key: String): List<Int>? {
+        private fun JsonElement.requireInteger(name: String): Int =
+            (this as? JsonPrimitive)?.intOrNull
+                ?: error("$name must be an integer, but got ${jsonTypeName()}")
+
+        private fun getIntIArray(jsonObject: JsonObject?, key: String, name: String = key): List<Int>? {
             return when (val element = jsonObject?.get(key)) {
                 JsonNull, null -> null
-                is JsonArray -> element.map {
-                    when (it) {
-                        is JsonObject, is JsonArray, JsonNull -> error("Element $it is not a int")
-                        is JsonPrimitive -> it.int
-                    }
+                is JsonArray -> element.mapIndexed { index, item ->
+                    item.requireInteger("$name[$index]")
                 }
-
-                is JsonPrimitive -> listOf(element.int)
-                else -> error("Element $element is not a Array")
+                is JsonPrimitive -> listOf(element.requireInteger(name))
+                is JsonObject -> error("$name must be an integer or an array of integers, but got object")
             }
         }
 
@@ -768,13 +787,10 @@ data class RawSubscription(
                 else -> null
             }
 
-        private fun getInt(jsonObject: JsonObject?, key: String): Int? =
+        private fun getInt(jsonObject: JsonObject?, key: String, name: String = key): Int? =
             when (val p = jsonObject?.get(key)) {
                 JsonNull, null -> null
-                is JsonPrimitive -> {
-                    p.int
-                }
-
+                is JsonPrimitive -> p.requireInteger(name)
                 else -> null
             }
 
@@ -902,6 +918,7 @@ data class RawSubscription(
                 priorityTime = getLong(jsonObject, "priorityTime"),
                 priorityActionMaximum = getInt(jsonObject, "priorityActionMaximum"),
                 ignoreGlobalGroupMatch = getBoolean(jsonObject, "ignoreGlobalGroupMatch"),
+                requiresManualEnable = getBoolean(jsonObject, "requiresManualEnable"),
             )
         }
 
@@ -1061,13 +1078,15 @@ data class RawSubscription(
             return list
         }
 
-        fun parse(source: String, json5: Boolean = true): RawSubscription {
+        fun parse(source: String, json5: Boolean = true): RawSubscription = try {
             val element = if (json5) {
                 Json5.parseToJsonElement(source)
             } else {
                 json.parseToJsonElement(source)
             }
-            return jsonToSubscriptionRaw(element.jsonObject)
+            jsonToSubscriptionRaw(element.jsonObject)
+        } catch (error: StackOverflowError) {
+            throw IllegalArgumentException("Subscription data is nested too deeply", error)
         }
 
         fun parseApp(jsonObject: JsonObject): RawApp {

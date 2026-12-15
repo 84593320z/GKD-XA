@@ -1,9 +1,11 @@
 package li.gkd.app.priv
 
+import li.gkd.app.delegateUncaughtException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -128,5 +130,121 @@ class CrashHandlerGateTest {
             release.countDown()
             primary.join(4_000)
         }
+    }
+
+    @Test fun failedCrashPersistenceStillDelegatesOriginalCrashOnce() {
+        val gate = CrashHandlerGate(writerTimeoutMillis = 1_000)
+        val crashingThread = Thread.currentThread()
+        val crash = IllegalStateException("original crash")
+        val persistenceFailure = IllegalStateException("structured crash persistence failed")
+        val writerFailure = AtomicReference<Throwable?>()
+        val delegations = AtomicInteger()
+        val fallbacks = AtomicInteger()
+        val receivedThread = AtomicReference<Thread?>()
+        val receivedError = AtomicReference<Throwable?>()
+        val previousHandler = Thread.UncaughtExceptionHandler { thread, error ->
+            delegations.incrementAndGet()
+            receivedThread.set(thread)
+            receivedError.set(error)
+        }
+        val originalDefaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            if (thread.name == "gkd-crash-writer") {
+                writerFailure.set(error)
+            } else {
+                originalDefaultHandler?.uncaughtException(thread, error)
+            }
+        }
+
+        try {
+            gate.handle(
+                writeCrash = { throw persistenceFailure },
+                terminate = {
+                    delegateUncaughtException(previousHandler, crashingThread, crash) {
+                        fallbacks.incrementAndGet()
+                    }
+                },
+            )
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(originalDefaultHandler)
+        }
+
+        assertSame(persistenceFailure, writerFailure.get())
+        assertEquals(1, delegations.get())
+        assertSame(crashingThread, receivedThread.get())
+        assertSame(crash, receivedError.get())
+        assertEquals(1, fallbacks.get())
+    }
+
+    @Test fun returningPreviousHandlerDelegatesOnceAndRunsFallbackOnce() {
+        val crashingThread = Thread.currentThread()
+        val crash = IllegalStateException("original crash")
+        val delegations = AtomicInteger()
+        val fallbacks = AtomicInteger()
+        val receivedThread = AtomicReference<Thread?>()
+        val receivedError = AtomicReference<Throwable?>()
+        val sequence = mutableListOf<String>()
+        val previousHandler = Thread.UncaughtExceptionHandler { thread, error ->
+            delegations.incrementAndGet()
+            receivedThread.set(thread)
+            receivedError.set(error)
+            sequence += "delegate"
+        }
+
+        delegateUncaughtException(previousHandler, crashingThread, crash) {
+            fallbacks.incrementAndGet()
+            sequence += "fallback"
+        }
+
+        assertEquals(1, delegations.get())
+        assertSame(crashingThread, receivedThread.get())
+        assertSame(crash, receivedError.get())
+        assertEquals(1, fallbacks.get())
+        assertEquals(listOf("delegate", "fallback"), sequence)
+    }
+
+    @Test fun throwingPreviousHandlerStillRunsFallback() {
+        val crashingThread = Thread.currentThread()
+        val crash = IllegalStateException("original crash")
+        val delegateFailure = IllegalArgumentException("previous handler failed")
+        val delegations = AtomicInteger()
+        val fallbacks = AtomicInteger()
+        val receivedThread = AtomicReference<Thread?>()
+        val receivedError = AtomicReference<Throwable?>()
+        val sequence = mutableListOf<String>()
+        val previousHandler = Thread.UncaughtExceptionHandler { thread, error ->
+            delegations.incrementAndGet()
+            receivedThread.set(thread)
+            receivedError.set(error)
+            sequence += "delegate"
+            throw delegateFailure
+        }
+        var thrown: Throwable? = null
+
+        try {
+            delegateUncaughtException(previousHandler, crashingThread, crash) {
+                fallbacks.incrementAndGet()
+                sequence += "fallback"
+            }
+        } catch (error: Throwable) {
+            thrown = error
+        }
+
+        assertSame(delegateFailure, thrown)
+        assertEquals(1, delegations.get())
+        assertSame(crashingThread, receivedThread.get())
+        assertSame(crash, receivedError.get())
+        assertEquals(1, fallbacks.get())
+        assertEquals(listOf("delegate", "fallback"), sequence)
+    }
+
+    @Test fun missingPreviousHandlerUsesProcessKillFallback() {
+        val fallbacks = AtomicInteger()
+
+        delegateUncaughtException(null, Thread.currentThread(), IllegalStateException("crash")) {
+            fallbacks.incrementAndGet()
+        }
+
+        assertEquals(1, fallbacks.get())
     }
 }

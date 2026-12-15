@@ -117,12 +117,13 @@ fun useControlPage(): ScaffoldExt {
                         } else {
                             topBarUiAutomation != null
                         }
-                    GkTooltipIconButtonBox(contentDescription = "工作模式") {
+                    val openWorkMode = stringResource(R.string.work_mode_open)
+                    GkTooltipIconButtonBox(contentDescription = stringResource(R.string.work_mode_title)) {
                         MiuixIconButton(
                             minWidth = 48.dp,
                             minHeight = 48.dp,
                             modifier = Modifier.semantics {
-                                onClick(label = "前往工作模式页面", action = null)
+                                onClick(label = openWorkMode, action = null)
                             },
                             onClick = throttle {
                                 mainVm.navigatePage(li.gkd.app.feature.settings.WorkModeRoute)
@@ -131,11 +132,12 @@ fun useControlPage(): ScaffoldExt {
                             GkPrivilegeConnectionIcon(
                                 connected = serviceConnected,
                                 // Tooltip 只说入口，读屏要能听出当前状态
-                                contentDescription = if (serviceConnected) {
-                                    "工作模式，运行中"
-                                } else {
-                                    "工作模式，未运行"
-                                },
+                                contentDescription = stringResource(
+                                    R.string.home_more_work_mode_status,
+                                    stringResource(
+                                        if (serviceConnected) R.string.home_more_running else R.string.home_more_not_running,
+                                    ),
+                                ),
                                 tint = perfDefaultIconTint(),
                             )
                         }
@@ -163,12 +165,13 @@ fun useControlPage(): ScaffoldExt {
                 .padding(contentPadding),
         ) {
             if (appOpsRestricted) {
+                val openRestrictions = stringResource(R.string.home_more_open_restrictions)
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 4.dp)
                         .semantics(mergeDescendants = true) {
-                            this.onClick(label = "前往解除限制页面", action = null)
+                            this.onClick(label = openRestrictions, action = null)
                         },
                     colors = CardDefaults.defaultColors(
                         color = MiuixTheme.colorScheme.errorContainer,
@@ -191,7 +194,7 @@ fun useControlPage(): ScaffoldExt {
                         )
                         Text(
                             modifier = Modifier.weight(1f),
-                            text = "检测到权限受限制，请前往解除",
+                            text = stringResource(R.string.home_more_permissions_restricted),
                             style = MiuixTheme.textStyles.body1,
                             color = MiuixTheme.colorScheme.onErrorContainer,
                         )
@@ -205,22 +208,22 @@ fun useControlPage(): ScaffoldExt {
 
             StatusOverviewSection()
 
-            PreferenceGroup(title = "服务", showTop = true) {
+            PreferenceGroup(title = stringResource(R.string.home_more_services), showTop = true) {
                 if (store.useA11y || actualA11yScopeAppList.contains(topAppId)) {
                     TextSwitch(
-                        title = "无障碍服务",
+                        title = stringResource(R.string.home_more_accessibility_service),
                         subtitle = if (a11yRunning) {
                             null
                         } else if (a11yServiceEnabled) {
-                            "无障碍发生故障"
+                            stringResource(R.string.a11y_fault)
                         } else if (writeSecureSettings) {
                             if (store.enableAutomator && a11yPartDisabled) {
-                                "无障碍局部关闭"
+                                stringResource(R.string.a11y_partially_disabled)
                             } else {
-                                "无障碍已关闭"
+                                stringResource(R.string.a11y_stopped)
                             }
                         } else {
-                            "无障碍未授权"
+                            stringResource(R.string.a11y_unauthorized)
                         },
                         checked = a11yRunning,
                         onCheckedChange = { newEnabled ->
@@ -233,16 +236,16 @@ fun useControlPage(): ScaffoldExt {
                     )
                 } else {
                     TextSwitch(
-                        title = "自动化服务",
+                        title = stringResource(R.string.home_more_automation_service),
                         subtitle = if (uiAutomation != null) {
                             null
                         } else if (privilegeContext == null) {
-                            "自动化未授权"
+                            stringResource(R.string.automation_unauthorized)
                         } else {
                             if (store.enableAutomator && a11yPartDisabled) {
-                                "自动化局部关闭"
+                                stringResource(R.string.automation_partially_disabled)
                             } else {
-                                "自动化已关闭"
+                                stringResource(R.string.automation_stopped)
                             }
                         },
                         checked = uiAutomation != null,
@@ -257,8 +260,8 @@ fun useControlPage(): ScaffoldExt {
                 }
 
                 TextSwitch(
-                    title = "常驻通知",
-                    subtitle = "显示运行状态及统计数据",
+                    title = stringResource(R.string.persistent_notification),
+                    subtitle = stringResource(R.string.status_statistics_description),
                     checked = manageRunning && store.enableStatusService,
                     onCheckedChange = vm.scope.launchUiAction<Boolean> { enabled ->
                         if (enabled) {
@@ -270,11 +273,11 @@ fun useControlPage(): ScaffoldExt {
                 )
             }
 
-            PreferenceGroup(title = "快捷入口") {
+            PreferenceGroup(title = stringResource(R.string.home_more_shortcuts)) {
                 SettingItem(
-                    title = "触发记录",
-                    subtitle = "规则误触可定位关闭",
-                    onClickLabel = "打开触发记录页面",
+                    title = stringResource(R.string.action_log_title),
+                    subtitle = stringResource(R.string.action_log_description),
+                    onClickLabel = stringResource(R.string.action_log_open),
                     onClick = {
                         mainVm.navigatePage(ActionLogRoute())
                     },
@@ -282,9 +285,9 @@ fun useControlPage(): ScaffoldExt {
 
                 if (activityServiceRunning) {
                     SettingItem(
-                        title = "界面日志",
-                        subtitle = "记录打开的应用及界面",
-                        onClickLabel = "打开界面日志页面",
+                        title = stringResource(R.string.activity_log_title),
+                        subtitle = stringResource(R.string.activity_record_description),
+                        onClickLabel = stringResource(R.string.activity_log_open),
                         onClick = {
                             mainVm.navigatePage(ActivityLogRoute)
                         },
@@ -292,9 +295,9 @@ fun useControlPage(): ScaffoldExt {
                 }
 
                 SettingItem(
-                    title = "了解 GKD",
-                    subtitle = "查阅规则文档和常见问题",
-                    onClickLabel = "打开规则文档页面",
+                    title = stringResource(R.string.gkd_learn_more),
+                    subtitle = stringResource(R.string.documentation_description),
+                    onClickLabel = stringResource(R.string.home_more_open_rule_docs),
                     onClick = {
                         mainVm.navigatePage(WebViewRoute(initUrl = HOME_PAGE_URL))
                     },
@@ -331,13 +334,15 @@ private fun StatusOverviewSection() {
     val animatedContainerColor by animateColorAsState(targetValue = statusColors.container, animationSpec = tween(250), label = "StatusCardContainer")
     val animatedIconColor by animateColorAsState(targetValue = statusColors.icon, animationSpec = tween(250), label = "StatusCardIcon")
 
-    val statusTitle = if (serviceRunning) {
-        "运行中"
-    } else if (useA11y) {
-        if (writeSecureSettings) "未运行" else "未授权"
-    } else {
-        if (privilegeContext != null) "未运行" else "未授权"
-    }
+    val authorized = if (useA11y) writeSecureSettings else privilegeContext != null
+    val statusTitle = stringResource(
+        when {
+            serviceRunning -> R.string.home_more_running
+            authorized -> R.string.home_more_not_running
+            else -> R.string.home_more_unauthorized
+        },
+    )
+    val openPermissions = stringResource(R.string.home_more_open_permissions)
 
     Column(
         modifier = Modifier.fillMaxWidth()
@@ -350,7 +355,7 @@ private fun StatusOverviewSection() {
                 .fillMaxWidth()
                 .semantics(mergeDescendants = true) {
                     role = Role.Button
-                    onClick(label = "前往工作模式与权限页面", action = null)
+                    onClick(label = openPermissions, action = null)
                 },
             colors = CardDefaults.defaultColors(color = animatedContainerColor, contentColor = colorScheme.onSurface),
             onClick = throttle { mainVm.navigatePage(PrivilegeServiceRoute) },
@@ -377,7 +382,12 @@ private fun StatusOverviewSection() {
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(if (useA11y) "无障碍服务" else "自动化服务", style = MiuixTheme.textStyles.body2)
+                    Text(
+                        text = stringResource(
+                            if (useA11y) R.string.home_more_accessibility_service else R.string.home_more_automation_service,
+                        ),
+                        style = MiuixTheme.textStyles.body2,
+                    )
                     Text(statusTitle, style = MiuixTheme.textStyles.title2)
                 }
                 PerfIcon(imageVector = PerfIcon.KeyboardArrowRight, tint = colorScheme.onSurfaceSecondary)
@@ -386,14 +396,14 @@ private fun StatusOverviewSection() {
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             DashboardMetric(
-                label = "订阅",
+                label = stringResource(R.string.subscription_title),
                 count = subsCount,
                 icon = PerfIcon.Layers,
                 modifier = Modifier.weight(1f),
                 onClick = throttle { mainVm.handleClickTab(BottomNavItem.SubsManage) },
             )
             DashboardMetric(
-                label = "应用",
+                label = stringResource(R.string.apps_title),
                 count = appCount,
                 icon = PerfIcon.Apps,
                 modifier = Modifier.weight(1f),
@@ -411,10 +421,11 @@ private fun DashboardMetric(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val switchTab = stringResource(R.string.home_more_switch_tab, label)
     Card(
         modifier = modifier.semantics(mergeDescendants = true) {
             role = Role.Button
-            onClick(label = "切换到${label}页面", action = null)
+            onClick(label = switchTab, action = null)
         },
         insideMargin = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         onClick = onClick,
@@ -465,7 +476,7 @@ private fun ServerStatusSection() {
     val latestRecord by SubscriptionState.latestRecordFlow.collectAsStateWithLifecycle()
     val subsStatus = ruleSummary.statusText(actionCount)
 
-    PreferenceGroup(title = "数据概览") {
+    PreferenceGroup(title = stringResource(R.string.home_more_overview)) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -486,7 +497,7 @@ private fun ServerStatusSection() {
                         .heightIn(min = GkUi.MinTouchTarget)
                         .squircleClip(cornerRadius = 10.dp)
                         .background(MiuixTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.6f))
-                        .clickable(onClickLabel = "前往应用的规则汇总页面", onClick = throttle {
+                        .clickable(onClickLabel = stringResource(R.string.app_rule_summary_open), onClick = throttle {
                             latestRecord?.let {
                                 mainVm.navigatePage(
                                     AppConfigRoute(
@@ -501,7 +512,7 @@ private fun ServerStatusSection() {
                 ) {
                     GroupNameText(
                         modifier = Modifier.weight(1f),
-                        preText = "最近触发：",
+                        preText = stringResource(R.string.action_log_recent_prefix),
                         isGlobal = latestRecord?.groupType == RuleGroupType.Global,
                         text = latestRecordDesc ?: "",
                         style = MiuixTheme.textStyles.body2,

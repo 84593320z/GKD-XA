@@ -1,10 +1,23 @@
 package li.gkd.app.data.subscription
 
-import io.ktor.client.request.get
+import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpRequestTimeoutException
+import io.ktor.utils.io.ClosedByteChannelException
 import java.io.IOException
-import li.gkd.app.util.downloadTextBounded
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,12 +43,14 @@ import li.songe.json5.decodeFromJson5String
 
 object SubscriptionRepository {
     private val updateMutex = MutexState()
+    private val refreshBusy = AtomicBoolean(false)
+    private val remoteEditBusy = AtomicBoolean(false)
 
     val snapshotFlow: StateFlow<Loadable<SubscriptionSnapshot>>
         field = MutableStateFlow<Loadable<SubscriptionSnapshot>>(Loadable.Loading)
     val updating = updateMutex.state
     val isBusy: Boolean
-        get() = updating.value
+        get() = refreshBusy.get() || remoteEditBusy.get() || updating.value
 
     suspend fun existingUpdateUrls(): Set<String> =
         Db.subsItemDao.queryAll().mapNotNullTo(mutableSetOf()) { it.updateUrl }
@@ -58,7 +73,7 @@ object SubscriptionRepository {
         ensureLocalSubscription()
     }
 
-    private suspend fun ensureLocalSubscription() = withContext(Dispatchers.IO) {
+    internal suspend fun ensureLocalSubscription() = withContext(Dispatchers.IO) {
         updateMutex.withStateLock {
             try {
                 val items = Db.subsItemDao.queryAll()
@@ -68,7 +83,16 @@ object SubscriptionRepository {
                         previous = SubscriptionSnapshot(),
                     )
                 }
-                if (items.any { it.id == LOCAL_SUBS_ID }) return@withStateLock
+                val local = items.firstOrNull { it.id == LOCAL_SUBS_ID }
+                if (local != null) {
+                    // A restore may have supplied the missing subscription before the retry.
+                    val snapshot = snapshotFlow.value.value
+                    if (snapshot != null && LOCAL_SUBS_ID in snapshot.updateErrors && LOCAL_SUBS_ID !in snapshot.subscriptions) {
+                        refreshRawSubscriptions(listOf(local))
+                        clearUpdateError(LOCAL_SUBS_ID)
+                    }
+                    return@withStateLock
+                }
                 val item = SubsItem(
                     id = LOCAL_SUBS_ID,
                     order = items.minByOrNull { it.order }?.order ?: 0,
@@ -76,6 +100,7 @@ object SubscriptionRepository {
                 if (SubscriptionFileStore.hasBody(LOCAL_SUBS_ID)) {
                     Db.subsItemDao.upsert(item)
                     refreshRawSubscriptions(listOf(item))
+                    clearUpdateError(LOCAL_SUBS_ID)
                 } else {
                     saveLocked(
                         subscription = RawSubscription(
@@ -90,10 +115,15 @@ object SubscriptionRepository {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (snapshotFlow.value !is Loadable.Ready) {
-                    snapshotFlow.value = Loadable.Failure(sanitizeSubscriptionError(e))
+                val failure = sanitizeSubscriptionError(e)
+                if (snapshotFlow.value is Loadable.Ready) {
+                    // The failed transaction left no local row. Keep all readable subscriptions
+                    // available and surface the error independently of the missing row's card.
+                    setSanitizedUpdateError(LOCAL_SUBS_ID, failure)
+                } else {
+                    snapshotFlow.value = Loadable.Failure(failure)
                 }
-                throw e
+                throw failure
             }
         }
     }
@@ -218,7 +248,7 @@ object SubscriptionRepository {
 
     suspend fun update(
         id: Long,
-        transform: (RawSubscription) -> RawSubscription,
+        transform: suspend (RawSubscription) -> RawSubscription,
     ): Boolean = withContext(Dispatchers.IO) {
         var changed = false
         updateMutex.withStateLock {
@@ -257,7 +287,6 @@ object SubscriptionRepository {
                             SubscriptionPersistence.DeleteStage.Database ->
                                 SubscriptionResult.FailureReason.DeleteData
                         },
-                        detail = safeSubscriptionErrorMessage(e),
                         cause = sanitizeSubscriptionError(e),
                     )
                     return@withStateLock
@@ -287,158 +316,181 @@ object SubscriptionRepository {
         url: String,
         oldItem: SubsItem? = null,
         onStage: suspend (SubscriptionAddStage) -> Unit = {},
+    ): SubscriptionResult = addOrModifyRemote(url, oldItem, { client }, onStage)
+
+    internal suspend fun addOrModifyRemote(
+        url: String,
+        oldItem: SubsItem?,
+        getHttpClient: () -> HttpClient,
+        onStage: suspend (SubscriptionAddStage) -> Unit,
     ): SubscriptionResult = withContext(Dispatchers.IO) {
         val validatedUrl = SubscriptionUrlPolicy.resolveUpdateUrl(url, null)
             ?: return@withContext SubscriptionResult.Failure(SubscriptionResult.FailureReason.InvalidUrl)
 
-        fun failure(
-            reason: SubscriptionResult.FailureReason,
-            detail: String? = null,
-            error: Exception? = null,
-        ): SubscriptionResult.Failure {
-            val safeError = error?.let(::sanitizeSubscriptionError)
-            oldItem?.id?.let { setSanitizedUpdateError(it, safeError ?: IllegalStateException(reason.name)) }
-            return SubscriptionResult.Failure(reason, detail ?: safeError?.message, safeError)
+        // Called under the writer lock. A restored placeholder must keep a visible failure
+        // if another subscription already owns its URL, but never mark a replacement row.
+        fun conflictLocked(items: List<SubsItem>): SubscriptionResult.Failure? {
+            if (oldItem != null) {
+                val current = items.firstOrNull { it.id == oldItem.id }
+                if (current == null || current.ctime != oldItem.ctime || current.mtime != oldItem.mtime ||
+                    current.updateUrl != oldItem.updateUrl) {
+                    return SubscriptionResult.Failure(SubscriptionResult.FailureReason.Changed)
+                }
+            }
+            if (items.any { it.updateUrl == validatedUrl && it.id != oldItem?.id }) {
+                if (oldItem != null) setSanitizedUpdateError(oldItem.id, SubscriptionLinkFailure.DuplicateUrl())
+                return SubscriptionResult.Failure(SubscriptionResult.FailureReason.DuplicateUrl)
+            }
+            return null
         }
 
-        var result: SubscriptionResult = SubscriptionResult.Busy
-        val acquired = updateMutex.tryWithStateLock {
-            val items = Db.subsItemDao.queryAll()
-            if (items.any { it.updateUrl == validatedUrl && it.id != oldItem?.id }) {
-                result = failure(SubscriptionResult.FailureReason.DuplicateUrl)
-                return@tryWithStateLock
+        // Do not attach a late failure to a deleted or replaced row.
+        suspend fun fetchFailure(reason: SubscriptionResult.FailureReason, error: Exception): SubscriptionResult {
+            currentCoroutineContext().ensureActive()
+            val safe = sanitizeSubscriptionError(error)
+            if (oldItem != null) return updateMutex.withStateLock {
+                conflictLocked(Db.subsItemDao.queryAll())?.let { return@withStateLock it }
+                setSanitizedUpdateError(oldItem.id, safe)
+                SubscriptionResult.Failure(reason, cause = safe)
             }
+            return SubscriptionResult.Failure(reason, cause = safe)
+        }
+
+        // Serialize just link submissions. Slow downloads must not own the writer lock or
+        // prevent a concurrent refresh from finishing. Recheck identity in both directions.
+        if (!remoteEditBusy.compareAndSet(false, true)) return@withContext SubscriptionResult.Busy
+        try {
+            updateMutex.withStateLock { conflictLocked(Db.subsItemDao.queryAll()) }?.let { return@withContext it }
             onStage(SubscriptionAddStage.Downloading)
             val text = try {
-                fetchSubscriptionText(validatedUrl, "订阅下载失败 subsId=${oldItem?.id ?: "new"}")
+                fetchSubscriptionText(validatedUrl, "订阅下载失败 subsId=${oldItem?.id ?: "new"}", getHttpClient())
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                result = failure(SubscriptionResult.FailureReason.Download, error = e)
-                return@tryWithStateLock
+                return@withContext fetchFailure(SubscriptionResult.FailureReason.Download, e)
             }
             onStage(SubscriptionAddStage.Parsing)
             val subscription = try {
                 RawSubscription.parse(text)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 LogUtils.d("订阅解析失败 subsId=${oldItem?.id ?: "new"} error=${e::class.simpleName}")
-                result = failure(SubscriptionResult.FailureReason.Parse, error = e)
-                return@tryWithStateLock
+                return@withContext fetchFailure(SubscriptionResult.FailureReason.Parse, e)
             }
             onStage(SubscriptionAddStage.Checking)
-            if (oldItem == null && items.any { it.id == subscription.id }) {
-                result = failure(SubscriptionResult.FailureReason.AlreadyExists)
-                return@tryWithStateLock
-            }
             if (oldItem != null && oldItem.id != subscription.id) {
-                result = failure(SubscriptionResult.FailureReason.IdMismatch)
-                return@tryWithStateLock
+                return@withContext fetchFailure(SubscriptionResult.FailureReason.IdMismatch, SubscriptionLinkFailure.IdMismatch())
             }
             if (subscription.id < 0) {
-                result = failure(
+                return@withContext SubscriptionResult.Failure(
                     reason = SubscriptionResult.FailureReason.InvalidId,
                     detail = subscription.id.toString(),
                 )
-                return@tryWithStateLock
             }
-            try {
+            updateMutex.withStateLock {
+                val items = Db.subsItemDao.queryAll()
+                conflictLocked(items)?.let { return@withStateLock it }
+                if (oldItem == null && items.any { it.id == subscription.id }) {
+                    return@withStateLock SubscriptionResult.Failure(SubscriptionResult.FailureReason.AlreadyExists)
+                }
+                currentCoroutineContext().ensureActive()
                 onStage(SubscriptionAddStage.Saving)
-                // 进入落盘阶段后不再响应取消，避免只写了一半
-                withContext(NonCancellable) {
-                    if (oldItem == null) {
-                        val newItem = SubsItem(
-                            id = subscription.id,
-                            updateUrl = validatedUrl,
-                            order = if (items.isEmpty()) 1 else items.maxOf { it.order } + 1,
-                        )
-                        saveLocked(subscription, newItem, mustBeNew = true)
-                    } else {
-                        saveLocked(subscription, urlEdit = SubscriptionPersistence.UrlEdit(oldItem, validatedUrl))
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val safeError = sanitizeSubscriptionError(e)
-                setSanitizedUpdateError(oldItem?.id ?: subscription.id, safeError)
-                result = SubscriptionResult.Failure(
-                    reason = SubscriptionResult.FailureReason.Save,
-                    detail = safeError.message,
-                    cause = safeError,
-                )
-                return@tryWithStateLock
-            }
-            result = SubscriptionResult.Success(
-                if (oldItem == null) {
-                    SubscriptionResult.SuccessKind.Added
-                } else {
-                    SubscriptionResult.SuccessKind.Modified
-                },
-            )
-        }
-        if (!acquired) return@withContext SubscriptionResult.Busy
-        result
-    }
-
-    suspend fun refresh(): SubscriptionResult = withContext(Dispatchers.IO) {
-        if (snapshotFlow.value is Loadable.Loading) {
-            return@withContext SubscriptionResult.Busy
-        }
-        var result: SubscriptionResult = SubscriptionResult.Busy
-        val acquired = updateMutex.tryWithStateLock {
-            val items = try {
-                Db.subsItemDao.queryAll()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (snapshotFlow.value !is Loadable.Ready) {
-                    snapshotFlow.value = Loadable.Failure(sanitizeSubscriptionError(e))
-                }
-                throw e
-            }
-            val currentSnapshot = snapshotFlow.value.value
-            val missingItems = if (currentSnapshot == null) {
-                items
-            } else {
-                items.filter { item -> item.id !in currentSnapshot.subscriptions }
-            }
-            val snapshot = refreshRawSubscriptions(
-                items = missingItems,
-                previous = currentSnapshot ?: SubscriptionSnapshot(),
-            )
-            val entries = items.map { item ->
-                SubsEntry(item, snapshot.subscriptions[item.id])
-            }
-            // Connectivity is determined by each bounded request.
-            LogUtils.d("开始检测更新")
-            var successCount = 0
-            var failedCount = 0
-            entries.filter { !it.subsItem.isLocal }.forEach { entry ->
                 try {
-                    val subscription = fetchUpdate(entry)
-                    if (subscription != null) {
-                        saveLocked(subscription)
-                        successCount++
-                    } else {
-                        clearUpdateError(entry.subsItem.id)
+                    withContext(NonCancellable) {
+                        if (oldItem == null) {
+                            val newItem = SubsItem(
+                                id = subscription.id,
+                                updateUrl = validatedUrl,
+                                order = if (items.isEmpty()) 1 else items.maxOf { it.order } + 1,
+                            )
+                            saveLocked(subscription, newItem, mustBeNew = true)
+                        } else {
+                            saveLocked(subscription, urlEdit = SubscriptionPersistence.UrlEdit(oldItem, validatedUrl))
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    failedCount++
-                    setUpdateError(entry.subsItem.id, e)
-                    LogUtils.d("检测更新失败 subsId=${entry.subsItem.id} error=${e::class.simpleName}")
+                    val safe = sanitizeSubscriptionError(e)
+                    if (oldItem != null) setSanitizedUpdateError(oldItem.id, safe)
+                    return@withStateLock SubscriptionResult.Failure(SubscriptionResult.FailureReason.Save, cause = safe)
+                }
+                SubscriptionResult.Success(
+                    if (oldItem == null) SubscriptionResult.SuccessKind.Added else SubscriptionResult.SuccessKind.Modified,
+                )
+            }
+        } finally {
+            remoteEditBusy.set(false)
+        }
+    }
+
+    suspend fun refresh(): SubscriptionResult = refresh { client }
+
+    internal suspend fun refresh(getHttpClient: () -> HttpClient): SubscriptionResult = withContext(Dispatchers.IO) {
+        if (!refreshBusy.compareAndSet(false, true)) return@withContext SubscriptionResult.Busy
+        try {
+            if (snapshotFlow.value is Loadable.Loading) return@withContext SubscriptionResult.Busy
+            val entries = updateMutex.withStateLock {
+                val items = try {
+                    Db.subsItemDao.queryAll()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (snapshotFlow.value !is Loadable.Ready) {
+                        snapshotFlow.value = Loadable.Failure(sanitizeSubscriptionError(e))
+                    }
+                    throw e
+                }
+                val current = snapshotFlow.value.value
+                val missing = if (current == null) items else items.filter { it.id !in current.subscriptions }
+                val snapshot = refreshRawSubscriptions(missing, current ?: SubscriptionSnapshot())
+                items.filterNot { it.isLocal }.map { SubsEntry(it, snapshot.subscriptions[it.id]) }
+            }
+            LogUtils.d("开始检测更新")
+            data class RefreshOutcome(val entry: SubsEntry, val subscription: RawSubscription?, val error: Exception?)
+            val semaphore = Semaphore(4)
+            val outcomes = coroutineScope {
+                entries.map { entry -> async {
+                    semaphore.withPermit {
+                        try { RefreshOutcome(entry, fetchUpdate(entry, getHttpClient), null) }
+                        catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { RefreshOutcome(entry, null, e) }
+                    }
+                } }.awaitAll()
+            }
+            var successCount = 0
+            var failedCount = 0
+            outcomes.forEach { outcome ->
+                currentCoroutineContext().ensureActive()
+                updateMutex.withStateLock {
+                    val id = outcome.entry.subsItem.id
+                    val currentItem = Db.subsItemDao.queryAll().firstOrNull { it.id == id }
+                    val currentSubscription = snapshotFlow.value.value?.subscriptions?.get(id)
+                    if (currentItem != outcome.entry.subsItem || currentSubscription != outcome.entry.subscription) return@withStateLock
+                    val error = outcome.error ?: try {
+                        if (outcome.subscription != null) {
+                            saveLocked(outcome.subscription)
+                            successCount++
+                        } else {
+                            clearUpdateError(id)
+                        }
+                        null
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        e
+                    }
+                    if (error != null) {
+                        failedCount++
+                        setUpdateError(id, error)
+                        LogUtils.d("检测更新失败 subsId=$id error=${error::class.simpleName}")
+                    }
                 }
             }
-            result = SubscriptionResult.Success(
-                kind = SubscriptionResult.SuccessKind.Refreshed,
-                count = successCount,
-                failedCount = failedCount,
-            )
             LogUtils.d("结束检测更新")
-        }
-        if (!acquired) return@withContext SubscriptionResult.Busy
-        result
+            SubscriptionResult.Success(kind = SubscriptionResult.SuccessKind.Refreshed, count = successCount, failedCount = failedCount)
+        } finally { refreshBusy.set(false) }
     }
 
     private suspend fun saveLocked(
@@ -534,9 +586,13 @@ object SubscriptionRepository {
     }
 
     /** 远程订阅的统一下载口径（对齐上游 70f89350）：失败先按传输失败归纳记一行，再原样抛出。 */
-    private suspend fun fetchSubscriptionText(url: String, operation: String): String {
+    private suspend fun fetchSubscriptionText(
+        url: String,
+        operation: String,
+        httpClient: HttpClient = client,
+    ): String {
         try {
-            return client.downloadTextBounded(url)
+            return httpClient.downloadSubscriptionTextBounded(url)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -545,35 +601,49 @@ object SubscriptionRepository {
         }
     }
 
-    private suspend fun fetchUpdate(entry: SubsEntry): RawSubscription? {
+    // A missing, oversized or malformed version document does not imply that the full
+    // subscription is unavailable. Only transport failures should skip the full request.
+    private fun isConnectionFailure(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }.take(16).any {
+            it is SocketException || it is SocketTimeoutException || it is HttpRequestTimeoutException ||
+                it is UnknownHostException || it is SSLException || it is ClosedByteChannelException
+        }
+
+    private suspend fun fetchUpdate(entry: SubsEntry, getHttpClient: () -> HttpClient): RawSubscription? {
         val item = entry.subsItem
         val current = entry.subscription
         val itemUpdateUrl = item.updateUrl ?: return null
         if (item.id < 0) return null
+        val httpClient = getHttpClient()
         val checkUrl = entry.checkUpdateUrl
         if (checkUrl != null && current != null) {
             try {
-                val version = json.decodeFromJson5String<SubsVersion>(
-                    client.downloadTextBounded(checkUrl, maxBytes = 64 * 1024, timeoutMillis = 15_000),
+                val checkText = httpClient.downloadSubscriptionTextBounded(
+                    checkUrl, maxBytes = 64 * 1024, timeoutMillis = 15_000,
                 )
+                val version = json.decodeFromJson5String<SubsVersion>(checkText)
                 if (version.id == current.id && version.version <= current.version) return null
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
                 logNetworkFailure("快速检测更新失败 subsId=${item.id}", e)
+                if (isConnectionFailure(e)) throw SubscriptionUrlPolicy.refreshFailure(itemUpdateUrl, e)
             }
         }
         val updateUrl = SubscriptionUrlPolicy.resolveRefreshUrl(itemUpdateUrl, current?.updateUrl)
             ?: throw IOException("订阅配置的更新 URL 无效")
         val text = try {
-            fetchSubscriptionText(updateUrl, "订阅下载失败 subsId=${item.id}")
+            fetchSubscriptionText(updateUrl, "订阅下载失败 subsId=${item.id}", httpClient)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            throw Exception(UiStrings.subscription_update_url_request_failed, e)
+            throw SubscriptionUrlPolicy.refreshFailure(itemUpdateUrl, e)
         }
         val subscription = try {
             RawSubscription.parse(text)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             throw Exception(UiStrings.text_parse_failed, e)
         }

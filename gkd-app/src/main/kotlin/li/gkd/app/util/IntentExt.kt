@@ -6,6 +6,9 @@ import li.gkd.app.util.ToastUtils.toast
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import kotlinx.coroutines.CancellationException
+import li.gkd.app.ui.share.logUiError
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.songe.codeorigin.CallSite
 
 fun Context.tryStartActivity(
@@ -14,10 +17,11 @@ fun Context.tryStartActivity(
 ) {
     try {
         startActivity(intent)
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
-        e.printStackTrace()
-        LogUtils.d("tryStartActivity", e, loc = loc)
-        toast(UiStrings.intent_launch_failed_prefix + (e.message ?: e.stackTraceToString()), loc = loc)
+        logUiError("tryStartActivity", e, loc = loc)
+        toast(UiStrings.intent_launch_failed_prefix + safeUiErrorMessage(e), loc = loc)
     }
 }
 

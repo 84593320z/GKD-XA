@@ -82,8 +82,11 @@ import li.gkd.app.text.UiStrings
 import li.gkd.app.MainActivity
 import li.gkd.app.app
 import li.gkd.app.ui.component.GkIconButtonDefaults
+import li.gkd.app.ui.share.logUiError
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.util.AndroidTarget
 import li.gkd.app.util.FolderUtils
+import li.gkd.app.util.PublicHttpUrlPolicy
 import li.gkd.app.util.TimeUtils.throttle
 import me.saket.telephoto.zoomable.ZoomableContentLocation
 import me.saket.telephoto.zoomable.rememberZoomableState
@@ -130,6 +133,7 @@ private val imageLoader by lazy {
                             .connectTimeout(30.seconds.toJavaDuration())
                             .readTimeout(30.seconds.toJavaDuration())
                             .writeTimeout(30.seconds.toJavaDuration())
+                            .addNetworkInterceptor(PublicHttpUrlPolicy.networkInterceptor())
                             .build()
                     }
                 ))
@@ -370,6 +374,7 @@ private fun UriImage(
 
                 override fun onError(request: ImageRequest, result: ErrorResult) {
                     phaseTextFlow.value = null
+                    logUiError("load image preview", result.throwable)
                 }
 
                 override fun onCancel(request: ImageRequest) {
@@ -448,10 +453,11 @@ private fun UriImage(
                         style = MiuixTheme.textStyles.body2,
                         textAlign = TextAlign.Center,
                     )
-                    stateVal.result.throwable.message?.let { msg ->
+                    val detail = safeUiErrorMessage(stateVal.result.throwable, fallback = "")
+                    if (detail.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = msg,
+                            text = detail,
                             color = Color.White.copy(alpha = 0.7f),
                             style = MiuixTheme.textStyles.footnote2,
                             modifier = Modifier.padding(horizontal = 16.dp),
@@ -512,7 +518,7 @@ private fun buildPreviewImageRequest(
     listener: EventListener? = null,
 ): ImageRequest {
     return ImageRequest.Builder(context)
-        .data(uri)
+        .data(safePreviewImageUri(uri))
         .crossfade(DefaultDurationMillis)
         .listener(listener)
         .run {
@@ -524,6 +530,15 @@ private fun buildPreviewImageRequest(
             }
         }
         .build()
+}
+
+private fun safePreviewImageUri(uri: String): String? {
+    val scheme = uri.substringBefore(':', missingDelimiterValue = "").trim().lowercase()
+    return if (scheme == "http" || scheme == "https") {
+        li.gkd.app.util.PublicHttpUrlPolicy.upgradePublicHttpToHttpsOrKeepPrivate(uri)
+    } else {
+        uri
+    }
 }
 
 private fun buildPreviewSubtitle(item: ImagePreviewItem): String? {

@@ -200,17 +200,13 @@ object PermissionStates {
         )
     }
 
-    val writeExternalStorage by lazy {
+    val writeExternalStorage: PermissionState by lazy {
         requestablePermissionState(
             name = UiStrings.permission_external_storage,
             purpose = UiStrings.permission_external_storage_description,
             permission = PermissionLists.getWriteExternalStoragePermission(),
             check = {
-                if (AndroidTarget.Q) {
-                    true
-                } else {
-                    app.checkGrantedPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                }
+                AndroidTarget.Q || AndroidPermissions.legacyStorage.all { app.checkGrantedPermission(it) }
             },
         )
     }

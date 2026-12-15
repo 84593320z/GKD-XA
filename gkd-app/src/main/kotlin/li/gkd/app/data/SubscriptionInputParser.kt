@@ -70,6 +70,8 @@ class SubscriptionInputParser private constructor(
 
     private fun <T> parseRule(block: () -> T): T = try {
         block()
+    } catch (e: StackOverflowError) {
+        error(UiStrings.format_invalid_detail(UiStrings.subscription_input_too_deep))
     } catch (e: Exception) {
         error(UiStrings.rule_invalid_detail(e.message))
     }
@@ -81,12 +83,17 @@ class SubscriptionInputParser private constructor(
         ): SubscriptionInputParser {
             val element = try {
                 Json5.parseToJsonElement(source)
+            } catch (e: StackOverflowError) {
+                error(UiStrings.format_invalid_detail(UiStrings.subscription_input_too_deep))
             } catch (e: Exception) {
                 error(UiStrings.format_invalid_detail(e.message))
             }
             if (element !is JsonObject) error(UiStrings.rule_object_required)
-            return SubscriptionInputParser(element.fillGroupKeys(defaultGroupKey))
+            return fromObject(element, defaultGroupKey)
         }
+
+        internal fun fromObject(element: JsonObject, defaultGroupKey: Int = 0): SubscriptionInputParser =
+            SubscriptionInputParser(element.fillGroupKeys(defaultGroupKey))
 
         private fun JsonObject.fillGroupKeys(defaultGroupKey: Int): JsonObject {
             val groups = this["groups"]

@@ -6,10 +6,12 @@ import li.gkd.db.SubsCategoryConfig
 import li.gkd.db.SubsGroupConfig
 import li.gkd.db.SubscriptionConfigSnapshot
 
-enum class RuleSetting(val value: Boolean?, val label: String) {
-    FollowDefault(null, UiStrings.setting_follow_default),
-    Enabled(true, UiStrings.setting_manual_enabled),
-    Disabled(false, UiStrings.setting_manual_disabled);
+enum class RuleSetting(val value: Boolean?, private val labelText: () -> String) {
+    FollowDefault(null, UiStrings::setting_follow_default),
+    Enabled(true, UiStrings::setting_manual_enabled),
+    Disabled(false, UiStrings::setting_manual_disabled);
+
+    val label: String get() = labelText()
 
     companion object {
         fun from(value: Boolean?): RuleSetting = when (value) {
@@ -80,6 +82,6 @@ data class RuleControlState(
     val available: Boolean get() = configuredEnabled && canEnable && !blockedApp && restrictions.isEmpty()
     val hasCustomSetting: Boolean get() = setting != RuleSetting.FollowDefault
     val label: String get() = if (setting == RuleSetting.FollowDefault) {
-        UiStrings.setting_follow_default_value(if (defaultEnabled) UiStrings.action_turn_on else UiStrings.action_close)
+        UiStrings.setting_follow_default_value(if (defaultEnabled) UiStrings.action_turn_on else UiStrings.action_turn_off)
     } else setting.label
 }

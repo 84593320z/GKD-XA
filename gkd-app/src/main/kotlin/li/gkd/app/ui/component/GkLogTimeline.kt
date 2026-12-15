@@ -37,6 +37,7 @@ import androidx.paging.compose.itemKey
 import li.gkd.app.data.appinfo.AppInfoRepository
 import li.gkd.app.text.UiStrings
 import li.gkd.app.ui.share.ListPlaceholder
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.ui.style.GkUi
 import li.gkd.app.ui.style.TABULAR_NUMBERS_FONT_FEATURE
 import li.gkd.app.util.format
@@ -149,7 +150,7 @@ private fun GkLogLoadError(cause: Throwable, onRetry: () -> Unit) {
             contentDescription = null,
         )
         Text(
-            text = cause.message?.takeIf { it.isNotBlank() } ?: UiStrings.data_load_failed,
+            text = safeUiErrorMessage(cause, UiStrings.data_load_failed),
             style = MiuixTheme.textStyles.body2,
             color = MiuixTheme.colorScheme.error,
             textAlign = TextAlign.Center,

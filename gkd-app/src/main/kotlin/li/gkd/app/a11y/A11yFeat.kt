@@ -90,9 +90,10 @@ private fun watchCaptureScreenshot() {
     selector.match(event, a11yEventAdapter, MatchOptions(fastQuery = false)).let {
         if (it == null) return
     }
+    if (!SnapshotCapture.tryAcquireAutomaticCapture()) return
     appScope.launchLogged {
         SnapshotCaptureMode.AUTOMATIC.run(
-            capture = { SnapshotCapture.capture().id },
+            capture = { SnapshotCapture.capture(automatic = true).id },
             aiEnabled = storeFlow.value.aiEnable,
             generate = { id, bypass -> AiRuleGenerator.generateRule(id, allowWhenAiDisabled = bypass) },
         )
@@ -102,7 +103,12 @@ private fun watchCaptureScreenshot() {
 private val autoSubscriptionRefresh = AutoSubscriptionRefresh(
     interval = { storeFlow.value.updateSubsInterval },
     minimumInterval = UpdateTimeOption.Everyday.value,
-    now = ::ruleNow,
+    elapsedNow = ::ruleNow,
+    wallNow = System::currentTimeMillis,
+    initialLastAttemptMillis = { storeFlow.value.autoRefreshLastAttempt },
+    persistLastAttemptMillis = { time ->
+        li.gkd.app.store.AppStore.updateSettings { it.copy(autoRefreshLastAttempt = time) }
+    },
     launch = { block -> appScope.launchLogged { block() } },
     refresh = { SubscriptionRepository.refresh() },
 )
@@ -125,11 +131,13 @@ private fun createVolumeReceiver() = object : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
         if (intent?.action == volumeChangedAction) {
             val t = ruleNow()
-            if (t - lastVolumeTriggerTime > 3000 && !ScreenUtils.isScreenLock()) {
+            if (t - lastVolumeTriggerTime > 3000 && !ScreenUtils.isScreenLock() &&
+                SnapshotCapture.tryAcquireAutomaticCapture()
+            ) {
                 lastVolumeTriggerTime = t
                 appScope.launchLogged {
                     SnapshotCaptureMode.AUTOMATIC.run(
-                        capture = { SnapshotCapture.capture().id },
+                        capture = { SnapshotCapture.capture(automatic = true).id },
                         aiEnabled = storeFlow.value.aiEnable,
                         generate = { id, bypass -> AiRuleGenerator.generateRule(id, allowWhenAiDisabled = bypass) },
                     )

@@ -5,14 +5,14 @@
   "scripts": {
     "fetch-selector-dist": "node ./gkd-selector/scripts/fetch-dist.ts"
   },
-  "dependencies": {
-    "@types/node": "^26.6.2",
+  "devDependencies": {
+    "@types/node": "^22.19.0",
     "typescript": "^7.0.2"
   },
   "devEngines": {
     "runtime": {
       "name": "node",
-      "version": "26.9.0",
+      "version": "22.x",
       "onFail": "warn"
     },
     "packageManager": {

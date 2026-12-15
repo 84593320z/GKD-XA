@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
 import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
 import top.yukonga.miuix.kmp.theme.LocalContentColor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -22,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
@@ -31,8 +33,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import li.gkd.app.text.UiStrings
 import li.gkd.app.MainActivity
+import li.gkd.app.R
 import li.gkd.app.data.AppInfo
-import li.gkd.app.permission.PermissionStates
 import li.gkd.app.store.AppStore.storeFlow
 import li.gkd.app.ui.AppConfigRoute
 import li.gkd.app.ui.EditBlockAppListRoute
@@ -126,14 +128,15 @@ fun useAppListPage(): ScaffoldExt {
                 },
                 actions = {
                 if (state.queryPackagesAbnormal) {
+                    val permissionName = stringResource(R.string.permission_query_apps)
                     CompositionLocalProvider(LocalContentColor provides MiuixTheme.colorScheme.error) {
                         PerfIconButton(
                             imageVector = PerfIcon.WarningAmber,
-                            contentDescription = PermissionStates.queryPackages.name + UiStrings.error_label,
+                            contentDescription = stringResource(R.string.home_more_permission_error, permissionName),
                             onClick = throttle(vm.scope.launchUiAction {
                                 mainVm.dialogRequests.showMessage(
                                     title = UiStrings.permission_error,
-                                    text = UiStrings.app_list_permission_error_description(PermissionStates.queryPackages.name)
+                                    text = UiStrings.app_list_permission_error_description(permissionName)
                                 )
                             }),
                         )
@@ -246,7 +249,7 @@ fun useAppListPage(): ScaffoldExt {
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
                                 Text(
-                                    text = "点击应用切换白名单；右下角可按包名批量编辑",
+                                    text = stringResource(R.string.home_more_whitelist_edit_hint),
                                     style = MiuixTheme.textStyles.body2,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                     modifier = Modifier.weight(1f),
@@ -283,7 +286,9 @@ fun useAppListPage(): ScaffoldExt {
                     )
                 }
                 item(ListPlaceholder.KEY, ListPlaceholder.TYPE) {
-                    if (appInfos.isEmpty() && searchStr.isNotEmpty()) {
+                    if (state.appFilterPending) {
+                        CircularProgressIndicator()
+                    } else if (appInfos.isEmpty() && searchStr.isNotEmpty()) {
                         GkEmptyState(
                             text = if (state.showAllApps) UiStrings.search_no_results else UiStrings.search_no_results_filter_hint,
                             icon = GkIcons.Search,

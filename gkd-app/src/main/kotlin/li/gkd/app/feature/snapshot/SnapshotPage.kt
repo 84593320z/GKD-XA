@@ -1,7 +1,6 @@
 package li.gkd.app.feature.snapshot
 
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -60,7 +59,7 @@ import coil3.request.ImageRequest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
-import li.gkd.app.MainActivity
+
 import li.gkd.app.MainViewModel
 import li.gkd.app.core.state.Loadable
 import li.gkd.app.data.date
@@ -85,6 +84,7 @@ import li.gkd.app.ui.component.SheetRequest
 import li.gkd.app.ui.component.rememberMultiSelectionState
 import li.gkd.app.ui.share.ListPlaceholder
 import li.gkd.app.ui.share.launchUi
+import li.gkd.app.ui.share.safeUiErrorMessage
 import li.gkd.app.ui.style.GkShapes
 import li.gkd.app.ui.style.readableTextColor
 import li.gkd.app.ui.style.lineHeightDp
@@ -112,7 +112,6 @@ data object SnapshotPageRoute : NavKey
 
 @Composable
 fun SnapshotPage() {
-    val context = LocalActivity.current as MainActivity
     val mainVm = MainViewModel.requireCurrent()
     val vm = viewModel<SnapshotVm>()
     val loadableState by vm.uiState.collectAsStateWithLifecycle()
@@ -173,7 +172,7 @@ fun SnapshotPage() {
                     text = confirmation,
                     confirmText = title,
                 )) return@launchUi
-            val actions = SnapshotActionHandler(mainVm = mainVm, vm = vm, activity = context)
+            val actions = SnapshotActionHandler(mainVm = mainVm, vm = vm)
             val savedCount = if (toAlbum) {
                 actions.saveSelectedToAlbum(targets)
             } else {
@@ -422,7 +421,7 @@ fun SnapshotPage() {
                         if (groups.isEmpty()) {
                             GkEmptyState(
                                 text = when {
-                                    loadError != null -> loadError.message ?: UiStrings.data_load_failed
+                                    loadError != null -> safeUiErrorMessage(loadError, UiStrings.data_load_failed)
                                     else -> UiStrings.data_empty
                                 },
                             )
@@ -445,7 +444,6 @@ fun SnapshotPage() {
         val actions = SnapshotActionHandler(
             mainVm = mainVm,
             vm = vm,
-            activity = context,
             onReplaced = { id ->
                 thumbnailVersions[id] = (thumbnailVersions[id] ?: 0) + 1
             },
@@ -459,6 +457,7 @@ fun SnapshotPage() {
             onShare = { actions.share(snapshot) },
             onSaveToDownloads = { actions.saveToDownloads(snapshot) },
             onUpload = { actions.upload(snapshot) },
+            onReupload = { actions.upload(snapshot, replaceExisting = true) },
             onSaveToAlbum = { actions.saveToAlbum(snapshot) },
             onReplace = { actions.replace(snapshot) },
             onDelete = { actions.delete(snapshot) },
@@ -628,7 +627,8 @@ private fun SnapshotCard(
                 }
             }
         }
-        val fullTime = remember(snapshot.id) { snapshot.id.format("yyyy-MM-dd HH:mm:ss") }
+        val captureTime = snapshot.capturedAt ?: snapshot.id
+        val fullTime = remember(snapshot.id, captureTime) { captureTime.format("yyyy-MM-dd HH:mm:ss") }
         // MIUIX 部分 TextStyle 的 lineHeight 不是 Sp，直接 toDp() 会抛
         // IllegalStateException: Only Sp can convert to Px
         val firstLineHeight = MiuixTheme.textStyles.body2.lineHeightDp(LocalDensity.current)
@@ -654,7 +654,7 @@ private fun SnapshotCard(
                     enableUserInput = false,
                 ) {
                     GkFixedTimeText(
-                        text = snapshot.id.format("HH:mm"),
+                        text = captureTime.format("HH:mm"),
                         modifier = (if (selectedMode) Modifier else Modifier.clickable {
                             timeTooltipScope.launch { timeTooltipState.show() }
                         }).semantics { contentDescription = fullTime },

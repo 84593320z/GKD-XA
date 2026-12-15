@@ -24,3 +24,10 @@ local.properties
 /.kotlin
 
 /gradle/libs.versions.updates.toml
+
+*.apk
+__pycache__/
+*.pyc
+node_modules/
+**/dist/
+release/
