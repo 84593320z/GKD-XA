@@ -33,8 +33,8 @@ android {
     defaultConfig {
         applicationId = "li.songe.gkdx"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 161
-        versionName = "1.6.0"
+        versionCode = 162
+        versionName = "1.6.1"
 
         vectorDrawables {
             useSupportLibrary = true

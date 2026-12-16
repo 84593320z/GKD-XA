@@ -15,6 +15,7 @@ import li.gkd.db.Db
 import li.gkd.db.initialize
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -58,6 +59,7 @@ class BackupImportPolicyTest {
         val databaseBefore = Db.withTransaction { Db.subscriptionConfigStore.capture() }
         val subscriptionId = 9_876_543_210L
         val recoveryId = subscriptionId + 1
+        val subscriptionFilesBefore = snapshotSubscriptionFiles()
         val subscriptionFile = FolderUtils.subsFolder.resolve("$subscriptionId.json")
         val subscriptionBefore = subscriptionFile.takeIf { it.exists() }?.readBytes()?.toList()
         val archiveStore = """{"aiEnable":true,"aiConfig":{"apiUrl":"https://preview-only.example/v1","apiKey":"preview-secret"},"enableMatch":false}"""
@@ -119,6 +121,141 @@ class BackupImportPolicyTest {
         if (subscriptionBefore != null) {
             assertEquals(subscriptionBefore, subscriptionFile.readBytes().toList())
         }
+
+        val rejectedArchives = listOf(
+            "diagnostic" to zipBytes(
+                "diagnostic-export.txt" to "this text is deliberately not inspected",
+                "diagnostics/action_log-0.json" to "{}",
+                "db.json" to "{\"formatVersion\":2}",
+                "store/store.json" to "{\"enableMatch\":false}",
+                "subscription/$recoveryId.json" to """{"id":$recoveryId,"name":"Diagnostic","version":1}""",
+            ),
+            "normalized-diagnostic-marker" to zipBytes(
+                "foo/../diagnostic-export.txt" to "path normalization must find this marker",
+                "store/store.json" to "{\"enableMatch\":false}",
+            ),
+            "plus-log" to zipBytes(
+                "db/gkd.db" to "not inspected",
+                "metadata/gkd.json" to "not inspected",
+                "log/gkd-20261216.log" to "not inspected",
+                "store/store.json" to "{\"enableMatch\":false}",
+            ),
+        )
+        rejectedArchives.forEachIndexed { index, (kind, bytes) ->
+            val rejectedUri = Uri.parse("content://backup-test/non-backup-$index.zip")
+            fun registerArchiveInput() {
+                Shadows.shadowOf(context.contentResolver)
+                    .registerInputStream(rejectedUri, ByteArrayInputStream(bytes))
+            }
+
+            registerArchiveInput()
+            var previewRejected = false
+            try {
+                BackupManager.prepareImport(rejectedUri)
+            } catch (_: IllegalArgumentException) {
+                previewRejected = true
+            }
+            assertTrue("$kind archive must be rejected before preview", previewRejected)
+
+            registerArchiveInput()
+            var importPrompted = false
+            var aiPrompted = false
+            var applyStarted = false
+            var importRejected = false
+            try {
+                BackupManager.importWithConsent(
+                    uri = rejectedUri,
+                    confirmImport = { importPrompted = true; true },
+                    confirmAi = { aiPrompted = true; true },
+                    beforeApply = { applyStarted = true },
+                )
+            } catch (_: IllegalArgumentException) {
+                importRejected = true
+            }
+            assertTrue("$kind archive must be rejected on the confirmation path", importRejected)
+            assertFalse(importPrompted)
+            assertFalse(aiPrompted)
+            assertFalse(applyStarted)
+            assertEquals(before, AppStore.exportBackupEntries())
+            assertEquals(databaseBefore, Db.withTransaction { Db.subscriptionConfigStore.capture() })
+            assertEquals(subscriptionFilesBefore, snapshotSubscriptionFiles())
+        }
+
+        val noDatabaseArchives = listOf(
+            "store-only" to zipBytes(
+                "store/store.json" to """{"enableMatch":false}""",
+            ),
+            "empty" to zipBytes(),
+            "directory-db-marker" to zipBytes(
+                "db.json/" to "",
+                "store/store.json" to """{"enableMatch":false}""",
+            ),
+            "case-variant-db-marker" to zipBytes(
+                "DB.JSON" to "{}",
+                "store/store.json" to """{"enableMatch":false}""",
+            ),
+            "directory-subscription-body" to zipBytes(
+                "subscription/123.json/" to "",
+            ),
+        )
+        noDatabaseArchives.forEachIndexed { index, (kind, bytes) ->
+            val noDatabaseUri = Uri.parse("content://backup-test/no-database-$index.zip")
+            Shadows.shadowOf(context.contentResolver)
+                .registerInputStream(noDatabaseUri, ByteArrayInputStream(bytes))
+            var previewRejected = false
+            try {
+                BackupManager.prepareImport(noDatabaseUri)
+            } catch (_: IllegalArgumentException) {
+                previewRejected = true
+            }
+            assertTrue("$kind archive without database metadata must be rejected", previewRejected)
+            assertEquals(before, AppStore.exportBackupEntries())
+            assertEquals(databaseBefore, Db.withTransaction { Db.subscriptionConfigStore.capture() })
+            assertEquals(subscriptionFilesBefore, snapshotSubscriptionFiles())
+        }
+
+        // The existing legacy-v1 and v2 backup formats remain importable.
+        val legacyV1Uri = Uri.parse("content://backup-test/legacy-v1.zip")
+        val legacyV1Bytes = zipBytes(
+            "db.json" to """{"subsItems":[],"subsConfigs":[],"appConfigs":[],"categoryConfigs":[]}""",
+        )
+        Shadows.shadowOf(context.contentResolver)
+            .registerInputStream(legacyV1Uri, ByteArrayInputStream(legacyV1Bytes))
+        val legacyV1Preview = BackupManager.prepareImport(legacyV1Uri)
+        assertNotNull(legacyV1Preview.prepared.dbData)
+        assertTrue(legacyV1Preview.prepared.subscriptions.isEmpty())
+
+        // A subscription-body-only partial backup is also supported and must not be rejected
+        // merely because it has no db.json.
+        val partialUri = Uri.parse("content://backup-test/partial-body.zip")
+        val partialBytes = zipBytes(
+            "subscription/$recoveryId.json" to """{"id":$recoveryId,"name":"Partial body","version":1,"updateUrl":"https://partial.example/data.json"}""",
+        )
+        Shadows.shadowOf(context.contentResolver)
+            .registerInputStream(partialUri, ByteArrayInputStream(partialBytes))
+        val partialPreview = BackupManager.prepareImport(partialUri)
+        assertNull(partialPreview.prepared.dbData)
+        assertEquals(listOf(recoveryId), partialPreview.prepared.subscriptions.map { it.id })
+        assertEquals(before, AppStore.exportBackupEntries())
+        assertEquals(databaseBefore, Db.withTransaction { Db.subscriptionConfigStore.capture() })
+        assertEquals(subscriptionFilesBefore, snapshotSubscriptionFiles())
+    }
+
+    private fun zipBytes(vararg entries: Pair<String, String>): ByteArray =
+        ByteArrayOutputStream().also { output ->
+            ZipOutputStream(output).use { zip ->
+                entries.forEach { (name, text) ->
+                    zip.putNextEntry(ZipEntry(name))
+                    zip.write(text.toByteArray())
+                    zip.closeEntry()
+                }
+            }
+        }.toByteArray()
+
+    private fun snapshotSubscriptionFiles(): Map<String, List<Byte>> {
+        val root = FolderUtils.subsFolder
+        return root.walkTopDown().filter { it.isFile }
+            .associate { it.relativeTo(root).invariantSeparatorsPath to it.readBytes().toList() }
     }
 
     @Test

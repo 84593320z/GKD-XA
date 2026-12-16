@@ -12,4 +12,6 @@ public interface IPackageManager extends IInterface {
     }
 
     IPackageInstaller getPackageInstaller();
+    String[] getPackagesForUid(int uid);
+    ApplicationInfo getApplicationInfo(String packageName, long flags, int userId);
 }

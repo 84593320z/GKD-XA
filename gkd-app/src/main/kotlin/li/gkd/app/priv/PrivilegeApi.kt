@@ -48,8 +48,8 @@ private fun canRecoverContext() = !CrashRecovery.isRecoveryBlocked && PrivilegeU
 private val userServiceSpec = PrivilegeUserServiceSpec(
     serviceClassName = UserService::class.java.name,
     // priv-kit 0.20 起 embedded 改为 process 枚举；version 随 UserService 实现或
-    // AIDL 契约变更递增（v2：新增 createInstallResultSender），避免复用旧契约的残留服务。
-    version = 2,
+    // AIDL 契约变更递增（v3：增加分段特权 APK 安装 RPC），避免复用旧契约的残留服务。
+    version = 3,
     process = PrivilegeUserServiceProcess.EMBEDDED,
 )
 
