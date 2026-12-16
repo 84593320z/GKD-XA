@@ -5,16 +5,11 @@ package li.gkd.app.platform
 import android.Manifest
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import android.content.pm.IPackageInstaller
-import android.content.pm.IPackageInstallerSession
-import android.content.pm.IPackageManager
-import android.content.pm.PackageInstaller
-import android.content.pm.PackageInstallerSessionHidden
-import android.content.pm.PackageInstallerSessionParamsHidden
 import android.content.pm.PackageManager
 import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
 import android.os.IBinder
-import android.content.pm.PackageManagerHidden
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import androidx.core.content.IntentCompat
 import androidx.core.content.pm.PackageInfoCompat
@@ -34,6 +29,7 @@ import li.gkd.app.priv.InstallSessionCallback
 import li.gkd.app.priv.InstallSessionHandle
 import li.gkd.app.priv.InstallSessionRegistry
 import li.gkd.app.priv.InstallSessionTerminal
+import li.gkd.app.priv.InstallSessionServerState
 import li.gkd.app.priv.PrivilegeOwnerLifecycle
 import li.gkd.app.util.UpdateApkIdentity
 import li.gkd.app.util.validateUpdateApkIdentity
@@ -42,7 +38,6 @@ import li.gkd.app.priv.currentUserId
 import li.gkd.app.priv.privilegeContextFlow
 import li.gkd.app.util.AndroidTarget
 import priv.kit.core.Privilege
-import priv.kit.core.binder.PrivilegeBinderWrapper
 
 /**
  * 特权静默安装更新（移植上游 8225f46a 的 PackageInstall.android）：
@@ -91,11 +86,38 @@ private const val INSTALL_RESULT_TIMEOUT_MILLIS = 2 * 60 * 1000L
 private val installMutex = Mutex()
 internal val updateInstallSessions = InstallSessionRegistry(PrivilegeOwnerLifecycle::setUpdateInstallationActive)
 
-internal data class VerifiedUpdateApk(val identity: UpdateApkIdentity)
+internal data class VerifiedUpdateApk(val identity: UpdateApkIdentity, val sha256: String)
 internal sealed interface PrivilegedInstallResult {
     data object Installed : PrivilegedInstallResult
     data class Failed(val canUseSystemInstaller: Boolean, val message: String) : PrivilegedInstallResult
 }
+
+internal sealed interface InstallReconciliation {
+    data object PreCommit : InstallReconciliation
+    data object Installed : InstallReconciliation
+    data class Pending(val serverState: Int?) : InstallReconciliation
+}
+
+/** A post-commit RPC failure is ambiguous until the installed package identity proves success. */
+internal fun classifyInstallReconciliation(
+    commitStarted: Boolean,
+    installedIdentityMatches: Boolean,
+    serverState: Int?,
+): InstallReconciliation = when {
+    installedIdentityMatches -> InstallReconciliation.Installed
+    !commitStarted -> InstallReconciliation.PreCommit
+    // The server records this transition before calling system_server. A reported pre-commit
+    // state therefore proves the commit RPC never crossed that boundary.
+    serverState == InstallSessionServerState.PRE_COMMIT -> InstallReconciliation.PreCommit
+    else -> InstallReconciliation.Pending(serverState)
+}
+
+/** A system-installer fallback is safe only after a confirmed pre-commit abandon or terminal failure. */
+internal fun canFallbackToSystemInstaller(
+    commitStarted: Boolean,
+    terminalFailure: Boolean,
+    preCommitAbandoned: Boolean,
+): Boolean = terminalFailure || preCommitAbandoned
 
 @Suppress("DEPRECATION")
 private fun PackageInfo.updateIdentity(): UpdateApkIdentity {
@@ -116,12 +138,31 @@ private fun PackageInfo.updateIdentity(): UpdateApkIdentity {
 @Suppress("DEPRECATION")
 internal fun verifyUpdatePackage(file: File, expectedVersionCode: Int?, expectedVersionName: String): VerifiedUpdateApk {
     require(file.isFile && file.length() > 0) { "更新包文件不存在或为空" }
+    val digestBefore = sha256File(file)
     val flags = if (AndroidTarget.P) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
     val archive = requireNotNull(app.packageManager.getPackageArchiveInfo(file.absolutePath, flags)) {
         "无法读取更新包元数据或签名"
     }.updateIdentity()
     val installed = app.packageManager.getPackageInfo(app.packageName, flags).updateIdentity()
-    return VerifiedUpdateApk(validateUpdateApkIdentity(archive, installed, expectedVersionCode, expectedVersionName))
+    val digestAfter = sha256File(file)
+    require(digestBefore == digestAfter) { "更新包在验证期间发生变化" }
+    return VerifiedUpdateApk(
+        validateUpdateApkIdentity(archive, installed, expectedVersionCode, expectedVersionName),
+        digestAfter,
+    )
+}
+
+private fun sha256File(file: File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            if (count > 0) digest.update(buffer, 0, count)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
 }
 
 internal suspend fun installPackagePrivileged(
@@ -139,7 +180,6 @@ internal suspend fun installPackagePrivileged(
         if (!hasPrivilegedInstallCapability()) {
             return@withLock PrivilegedInstallResult.Failed(true, "特权服务没有 INSTALL_PACKAGES 权限")
         }
-        var installer: IPackageInstaller? = null
         var sessionId: Int? = null
         var commitStarted = false
         var sessionHandle: InstallSessionHandle? = null
@@ -149,39 +189,54 @@ internal suspend fun installPackagePrivileged(
 
         fun abandonUncommitted(): Boolean {
             if (sessionId == null) return true
-            return runCatching { requireNotNull(installer).abandonSession(requireNotNull(sessionId)) }.isSuccess
+            return runCatching { context.abandonInstallSession(requireNotNull(sessionId)) }.getOrDefault(false)
         }
 
         fun terminalResult(): PrivilegedInstallResult? = when (val terminal = sessionHandle?.terminal) {
             InstallSessionTerminal.Success -> PrivilegedInstallResult.Installed
-            is InstallSessionTerminal.Failure -> PrivilegedInstallResult.Failed(true, terminal.message)
+            is InstallSessionTerminal.Failure -> PrivilegedInstallResult.Failed(
+                canFallbackToSystemInstaller(commitStarted = true, terminalFailure = true, preCommitAbandoned = false),
+                terminal.message,
+            )
             null -> null
         }
 
         fun reconcile(message: String): PrivilegedInstallResult {
             terminalResult()?.let { return it }
-            if (!commitStarted) {
-                val abandoned = abandonUncommitted()
-                if (abandoned) sessionHandle?.forget()
-                return PrivilegedInstallResult.Failed(abandoned, message)
-            }
-            // A thrown commit RPC can still have reached system_server. Never resubmit based on
-            // an exception alone. Check both the installed identity and the live session first.
-            val installed = runCatching {
+            val installedIdentityMatches = runCatching {
                 @Suppress("DEPRECATION")
                 val flags = if (AndroidTarget.P) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
                 app.packageManager.getPackageInfo(app.packageName, flags).updateIdentity()
-            }.getOrNull()
-            val sessionProbe = runCatching { requireNotNull(installer).getSessionInfo(requireNotNull(sessionId)) }
-            if (installed == verified.identity) {
-                sessionHandle?.settle(InstallSessionTerminal.Success)
+            }.getOrNull() == verified.identity
+            val serverState = if (commitStarted) {
+                sessionId?.let { id -> runCatching { context.inspectInstallSession(id) }.getOrNull() }
+            } else {
+                null
             }
-            terminalResult()?.let { return it }
-            // Session absence alone can race successful replacement. Only a terminal failure
-            // callback authorises a post-commit fallback; all uncertain outcomes stay closed.
-            // Keep process pending/suppression ownership for a late callback after await ends.
-            val detail = if (sessionProbe.isSuccess && sessionProbe.getOrNull() != null) "系统仍保留安装会话" else "无法确认最终安装结果"
-            return PrivilegedInstallResult.Failed(false, message + "；" + detail + "。请等待系统完成后检查应用版本，再重试。")
+            return when (val resolution = classifyInstallReconciliation(commitStarted, installedIdentityMatches, serverState)) {
+                InstallReconciliation.PreCommit -> {
+                    val abandoned = abandonUncommitted()
+                    if (abandoned) sessionHandle?.forget()
+                    PrivilegedInstallResult.Failed(
+                        canFallbackToSystemInstaller(commitStarted, terminalFailure = false, preCommitAbandoned = abandoned),
+                        message,
+                    )
+                }
+                InstallReconciliation.Installed -> {
+                    sessionHandle?.settle(InstallSessionTerminal.Success)
+                    terminalResult() ?: PrivilegedInstallResult.Installed
+                }
+                is InstallReconciliation.Pending -> {
+                    // Session absence alone can race successful replacement. Only an explicit terminal
+                    // failure callback enables fallback; unknown outcomes remain process-pending.
+                    val detail = if (resolution.serverState == InstallSessionServerState.COMMITTING) {
+                        "系统仍保留安装会话"
+                    } else {
+                        "无法确认最终安装结果"
+                    }
+                    PrivilegedInstallResult.Failed(false, message + "；" + detail + "。请等待系统完成后检查应用版本，再重试。")
+                }
+            }
         }
 
         try {
@@ -191,28 +246,17 @@ internal suspend fun installPackagePrivileged(
             val installerPackage = if (isRootOrShell) "com.android.shell" else {
                 requireNotNull(app.packageManager.getPackagesForUid(uid)?.firstOrNull()) { "无法确定安装器包名" }
             }
-            val packageManager = IPackageManager.Stub.asInterface(
-                requireNotNull(PrivilegeBinderWrapper.fromSystemService("package")),
-            )
-            val packageInstaller = IPackageInstaller.Stub.asInterface(
-                PrivilegeBinderWrapper.fromBinder(packageManager.packageInstaller.asBinder()),
-            )
-            installer = packageInstaller
-            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
-                setAppPackageName(verified.identity.packageName)
-                setSize(file.length())
-                val hidden = this as PackageInstallerSessionParamsHidden
-                hidden.installFlags = hidden.installFlags or PackageManagerHidden.INSTALL_REPLACE_EXISTING
-                if (AndroidTarget.P) hidden.installerPackageName = marketPackage
-                if (AndroidTarget.S) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
-            }
             val sessionInstallerPackage = if (!AndroidTarget.P && isRootOrShell) marketPackage ?: installerPackage else installerPackage
-            val createdId = if (AndroidTarget.S) {
-                packageInstaller.createSession(params, sessionInstallerPackage, null, currentUserId)
-            } else {
-                packageInstaller.createSession(params, sessionInstallerPackage, currentUserId)
-            }
+            val createdId = context.createInstallSession(
+                packageName = verified.identity.packageName,
+                apkSize = file.length(),
+                apkSha256 = verified.sha256,
+                installerPackage = installerPackage,
+                sessionInstallerPackage = sessionInstallerPackage,
+                marketPackage = marketPackage,
+            )
             sessionId = createdId
+            // Register before any APK bytes are sent so every subsequent failure owns a local handle.
             val handle = updateInstallSessions.register(createdId, file.absolutePath)
             sessionHandle = handle
             val callback = InstallSessionCallback(handle, completion)
@@ -220,53 +264,37 @@ internal suspend fun installPackagePrivileged(
                 binder.linkToDeath(deathRecipient, 0)
                 linkedBinders += binder
             }
-            val sessionBinder = IPackageInstallerSession.Stub.asInterface(
-                PrivilegeBinderWrapper.fromBinder(packageInstaller.openSession(createdId).asBinder()),
-            )
-            (PackageInstallerSessionHidden(sessionBinder) as PackageInstaller.Session).use { session ->
-                session.openWrite("base.apk", 0, file.length()).use { output ->
-                    file.inputStream().use { input ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            ensureActive()
-                            val count = input.read(buffer)
-                            if (count < 0) break
-                            ensureActive()
-                            output.write(buffer, 0, count)
-                        }
-                    }
-                    ensureActive()
-                    session.fsync(output)
-                }
-                ensureActive()
-                val receiver = context.createInstallResultSender(installerPackage, object : IInstallResultListener.Stub() {
-                    override fun onResult(result: Intent) {
-                        when (val status = result.getIntExtra(PackageInstaller.EXTRA_STATUS, Int.MIN_VALUE)) {
-                            PackageInstaller.STATUS_SUCCESS -> callback.accept(InstallEvent.Success)
-                            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                                val intent = IntentCompat.getParcelableExtra(result, Intent.EXTRA_INTENT, Intent::class.java)
-                                if (intent != null) callback.accept(InstallEvent.Pending(intent))
-                                else completion.disconnected()
-                            }
-                            PackageInstaller.STATUS_FAILURE,
-                            PackageInstaller.STATUS_FAILURE_BLOCKED,
-                            PackageInstaller.STATUS_FAILURE_ABORTED,
-                            PackageInstaller.STATUS_FAILURE_INVALID,
-                            PackageInstaller.STATUS_FAILURE_CONFLICT,
-                            PackageInstaller.STATUS_FAILURE_STORAGE,
-                            PackageInstaller.STATUS_FAILURE_INCOMPATIBLE,
-                            PackageInstaller.STATUS_FAILURE_TIMEOUT -> callback.accept(InstallEvent.Failure(
-                                result.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)?.takeIf { it.isNotBlank() }
-                                    ?: "特权安装失败，状态码：" + status,
-                            ))
-                            else -> completion.disconnected() // Missing/unrecognised status is not a failure.
-                        }
-                    }
-                })
-                ensureActive()
-                commitStarted = true
-                session.commit(receiver)
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { apkFd ->
+                context.writeInstallSession(createdId, apkFd)
             }
+            ensureActive()
+            val receiver = context.createInstallSessionResultSender(createdId, installerPackage, object : IInstallResultListener.Stub() {
+                override fun onResult(result: Intent) {
+                    when (val status = result.getIntExtra(PackageInstaller.EXTRA_STATUS, Int.MIN_VALUE)) {
+                        PackageInstaller.STATUS_SUCCESS -> callback.accept(InstallEvent.Success)
+                        PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                            val intent = IntentCompat.getParcelableExtra(result, Intent.EXTRA_INTENT, Intent::class.java)
+                            if (intent != null) callback.accept(InstallEvent.Pending(intent))
+                            else completion.disconnected()
+                        }
+                        PackageInstaller.STATUS_FAILURE,
+                        PackageInstaller.STATUS_FAILURE_BLOCKED,
+                        PackageInstaller.STATUS_FAILURE_ABORTED,
+                        PackageInstaller.STATUS_FAILURE_INVALID,
+                        PackageInstaller.STATUS_FAILURE_CONFLICT,
+                        PackageInstaller.STATUS_FAILURE_STORAGE,
+                        PackageInstaller.STATUS_FAILURE_INCOMPATIBLE,
+                        PackageInstaller.STATUS_FAILURE_TIMEOUT -> callback.accept(InstallEvent.Failure(
+                            result.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)?.takeIf { it.isNotBlank() }
+                                ?: "特权安装失败，状态码：" + status,
+                        ))
+                        else -> completion.disconnected() // Missing/unrecognised status is not a failure.
+                    }
+                }
+            })
+            ensureActive()
+            commitStarted = true
+            context.commitInstallSession(createdId, receiver)
             when (val result = completion.await(INSTALL_RESULT_TIMEOUT_MILLIS) { intent ->
                 withContext(Dispatchers.Main) { app.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             }) {

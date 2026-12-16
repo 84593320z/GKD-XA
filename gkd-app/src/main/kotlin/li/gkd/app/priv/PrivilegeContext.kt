@@ -23,6 +23,7 @@ import android.content.pm.PackageInfo
 import android.graphics.Bitmap
 import android.os.DeadObjectException
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import com.hjq.permissions.permission.dangerous.GetInstalledAppsPermission
 import li.gkd.app.META
@@ -126,6 +127,51 @@ class PrivilegeContext private constructor(
             currentUserId,
             listener,
         )
+
+    fun createInstallSession(
+        packageName: String,
+        apkSize: Long,
+        apkSha256: String,
+        installerPackage: String,
+        sessionInstallerPackage: String,
+        marketPackage: String?,
+    ): Int = userService.createInstallSession(
+        packageName,
+        apkSize,
+        apkSha256,
+        installerPackage,
+        sessionInstallerPackage,
+        marketPackage,
+        currentUserId,
+    )
+
+    fun writeInstallSession(sessionId: Int, apkFd: ParcelFileDescriptor) {
+        userService.writeInstallSession(sessionId, apkFd)
+    }
+
+    fun commitInstallSession(sessionId: Int, statusReceiver: IntentSender) {
+        userService.commitInstallSession(sessionId, statusReceiver)
+    }
+
+    fun inspectInstallSession(sessionId: Int): Int =
+        userService.inspectInstallSession(sessionId, currentUserId)
+
+    fun abandonInstallSession(sessionId: Int): Boolean =
+        userService.abandonInstallSession(sessionId, currentUserId)
+
+    fun createInstallSessionResultSender(
+        sessionId: Int,
+        callingPackage: String,
+        listener: IInstallResultListener,
+    ): IntentSender = userService.createInstallSessionResultSender(
+        sessionId,
+        Intent.makeRestartActivityTask(
+            ComponentName(META.appId, MainActivity::class.java.name),
+        ),
+        callingPackage,
+        currentUserId,
+        listener,
+    )
 
     private suspend fun initialize() {
         activityManager.value.registerTaskStackListener(CompatTaskStackListener)
